@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+*.tsbuildinfo
+
+# Test / coverage
+coverage/
+
+# Logs (audit logs may contain sensitive metadata — never commit them)
+*.log
+logs/
+audit/*.jsonl
+*.audit.jsonl
+
+# Secrets & local config — GateZero must never commit credentials
+.env
+.env.*
+!.env.example
+secrets/
+*.pem
+*.key
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

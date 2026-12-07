@@ -1,0 +1,78 @@
+# GateZero Core — Engineering & Security Invariants
+
+GateZero Core (v0.1) is an open-source, deterministic MCP (Model Context Protocol)
+authorization gateway ("AI Agent Action Control"). It sits between an AI agent and
+downstream MCP servers and decides, for every tool call, whether it is allowed,
+denied, or held for human approval.
+
+The rules below are **non-negotiable**. Any change that weakens one of them must be
+rejected, even if it makes a feature easier to build.
+
+## Security invariants
+
+### 1. Fail-closed by default
+- If policy evaluation throws, config is missing/invalid, a schema fails to parse,
+  the approval store is unreachable, or any gateway error occurs: **DENY** the tool call.
+- Never fail-open. There is no "permissive mode", no fallback to allow, no
+  `catch { return allow }`.
+- Unknown tools, unknown servers, and unmatched rules resolve to the policy's
+  `default` decision, which must be `deny` unless explicitly configured otherwise.
+- Every code path that returns a decision must be exhaustive (use `never` checks on
+  discriminated unions); the absence of a decision is a deny.
+
+### 2. Deterministic policy decisions only
+- Policy evaluation **MUST NOT** call an LLM, the network, or any non-deterministic source.
+- The evaluator is a pure function: `(policy, request, context) -> decision`. Same
+  inputs always yield the same output. Time is passed in via `context`, never read
+  inside the evaluator.
+- Target latency: **< 10 ms** per decision. No I/O in the hot path; policies are
+  loaded and validated once at startup (or on explicit reload).
+
+### 3. Zero-bypass principle
+- Agents never receive raw downstream API secrets (tokens, keys, passwords).
+- Credentials are resolved from the secret store and injected by GateZero **only
+  after** authorization passes, and only for the specific downstream call.
+- Secrets must never appear in tool results, error messages, logs, or approval
+  prompts returned to the agent.
+
+### 4. Cryptographic approval binding
+- A human approval binds to exactly:
+  - the tool name (and downstream server id),
+  - the SHA-256 hash of the **canonicalized** arguments (stable key ordering, no
+    insignificant whitespace),
+  - a short TTL (expiry timestamp).
+- An approval is single-use. Any mismatch in tool, argument hash, or an expired TTL
+  invalidates it → deny.
+- Compare hashes/tokens with constant-time comparison.
+
+### 5. Tamper-evident audit logs
+- Every decision (`allow` / `deny` / `require_approval` / approval granted / approval
+  rejected / error) is written to the audit log.
+- Each entry includes the SHA-256 hash of the previous entry (hash chain), so any
+  modification, deletion, or reordering is detectable.
+- Secrets and PII are redacted **before** an entry is hashed and written.
+- If the audit log cannot be written, the call is denied (fail-closed applies).
+
+## Engineering standards
+
+- TypeScript with `strict: true`. **No `any`** (use `unknown` + narrowing / zod).
+- ESM only (`"type": "module"`), Node.js >= 20.
+- Validate all external input (config, policies, MCP messages) with `zod` at the boundary.
+- Clean modular architecture — one responsibility per module:
+  - `src/policy/`   — deterministic policy loader & evaluator
+  - `src/audit/`    — hash-chained logger & redactor
+  - `src/approval/` — human-in-the-loop & argument hash binding
+  - `src/proxy/`    — MCP stdio proxy gateway
+  - `src/config/`   — schemas & secret handling
+  - `src/utils/`    — shared primitives (canonical JSON + SHA-256 used by audit and approval hashing)
+- Unit tests with **Vitest** for every module; security-relevant behavior (fail-closed
+  paths, hash-chain verification, approval mismatch/expiry, redaction) must have
+  explicit tests in `tests/`.
+- No new runtime dependencies without a clear justification.
+
+## Commands
+
+- `npm run build`      — type-check and compile to `dist/`
+- `npm run typecheck`  — type-check only
+- `npm test`           — run the Vitest suite once
+- `npm run test:watch` — run Vitest in watch mode

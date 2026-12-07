@@ -1,0 +1,256 @@
+/**
+ * Strict Zod v4 schema for GateZero policy files.
+ *
+ * Design rules:
+ * - Every object is strict: unknown keys are rejected, so a typo in a security
+ *   policy can never be silently ignored.
+ * - `default` can only be "deny" (fail-closed).
+ * - Conditions use a fixed set of linear-time operators; no user regex.
+ * - Names that could be used for prototype pollution are rejected wherever a
+ *   user-controlled string becomes an object key or a lookup path.
+ */
+import { z } from "zod";
+import { DETECTOR_NAMES } from "../audit/detectors.js";
+import { MAX_GLOB_PATTERN_LENGTH } from "./glob.js";
+
+/** Path segments / record keys that must never be used as object keys. */
+export const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
+
+const notForbiddenKey = (value: string): boolean => !FORBIDDEN_KEYS.has(value);
+const FORBIDDEN_KEY_MESSAGE = "Reserved name (__proto__, constructor, prototype) is not allowed";
+
+// ---------------------------------------------------------------------------
+// Primitive building blocks
+// ---------------------------------------------------------------------------
+
+const IdentifierSchema = z
+  .string()
+  .min(1)
+  .max(64)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/, "Must contain only letters, digits, '_' and '-', starting with a letter or digit");
+
+export const ServerIdSchema = IdentifierSchema.refine(notForbiddenKey, FORBIDDEN_KEY_MESSAGE);
+
+export const RuleIdSchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9_.-]*$/, "Must contain only letters, digits, '_', '.' and '-'");
+
+const EnvVarNameSchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "Must be a valid environment variable name")
+  .refine(notForbiddenKey, FORBIDDEN_KEY_MESSAGE);
+
+/** Glob pattern for tool names: MCP tool-name characters plus `*` and `?`. */
+export const ToolPatternSchema = z
+  .string()
+  .min(1)
+  .max(MAX_GLOB_PATTERN_LENGTH)
+  .regex(/^[A-Za-z0-9_.\-/:*?]+$/, "Tool pattern may contain only letters, digits, '_', '.', '-', '/', ':', '*' and '?'");
+
+/**
+ * Dot-separated argument path, e.g. `owner` or `pull_request.base`.
+ * Each segment is a plain identifier; prototype-pollution names are rejected.
+ */
+export const ArgPathSchema = z
+  .string()
+  .min(1)
+  .max(256)
+  .regex(/^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$/, "Argument path must be dot-separated segments of letters, digits, '_' or '-'")
+  .refine((path) => path.split(".").every(notForbiddenKey), "Argument path contains a reserved segment (__proto__, constructor, prototype)")
+  .refine((path) => path.split(".").length <= 16, "Argument path may have at most 16 segments");
+
+const FiniteNumberSchema = z.number().refine(Number.isFinite, "Must be a finite number");
+const ScalarSchema = z.union([z.string().max(1024), FiniteNumberSchema, z.boolean()]);
+const ScalarListSchema = z.array(ScalarSchema).min(1).max(256);
+const AffixSchema = z.string().min(1).max(1024);
+const GlobPatternSchema = z.string().min(1).max(MAX_GLOB_PATTERN_LENGTH);
+
+export type Scalar = z.infer<typeof ScalarSchema>;
+
+// ---------------------------------------------------------------------------
+// Conditions
+// ---------------------------------------------------------------------------
+
+/** Normalized condition used by the evaluator: exactly one operator per condition. */
+export type Condition =
+  | { readonly arg: string; readonly op: "equals" | "not_equals"; readonly value: Scalar }
+  | { readonly arg: string; readonly op: "in" | "not_in"; readonly value: readonly Scalar[] }
+  | { readonly arg: string; readonly op: "starts_with" | "ends_with" | "glob"; readonly value: string }
+  | { readonly arg: string; readonly op: "gt" | "gte" | "lt" | "lte"; readonly value: number };
+
+export type ConditionOperator = Condition["op"];
+
+export const CONDITION_OPERATORS: readonly ConditionOperator[] = [
+  "equals",
+  "not_equals",
+  "in",
+  "not_in",
+  "starts_with",
+  "ends_with",
+  "glob",
+  "gt",
+  "gte",
+  "lt",
+  "lte",
+];
+
+/**
+ * YAML form: `{ arg: <path>, <operator>: <value> }` with exactly one operator.
+ * Parsed into the normalized `Condition` shape.
+ */
+export const ConditionSchema = z
+  .strictObject({
+    arg: ArgPathSchema,
+    equals: ScalarSchema.optional(),
+    not_equals: ScalarSchema.optional(),
+    in: ScalarListSchema.optional(),
+    not_in: ScalarListSchema.optional(),
+    starts_with: AffixSchema.optional(),
+    ends_with: AffixSchema.optional(),
+    glob: GlobPatternSchema.optional(),
+    gt: FiniteNumberSchema.optional(),
+    gte: FiniteNumberSchema.optional(),
+    lt: FiniteNumberSchema.optional(),
+    lte: FiniteNumberSchema.optional(),
+  })
+  .transform((raw, ctx): Condition => {
+    const { arg } = raw;
+    const found: Condition[] = [];
+    if (raw.equals !== undefined) found.push({ arg, op: "equals", value: raw.equals });
+    if (raw.not_equals !== undefined) found.push({ arg, op: "not_equals", value: raw.not_equals });
+    if (raw.in !== undefined) found.push({ arg, op: "in", value: raw.in });
+    if (raw.not_in !== undefined) found.push({ arg, op: "not_in", value: raw.not_in });
+    if (raw.starts_with !== undefined) found.push({ arg, op: "starts_with", value: raw.starts_with });
+    if (raw.ends_with !== undefined) found.push({ arg, op: "ends_with", value: raw.ends_with });
+    if (raw.glob !== undefined) found.push({ arg, op: "glob", value: raw.glob });
+    if (raw.gt !== undefined) found.push({ arg, op: "gt", value: raw.gt });
+    if (raw.gte !== undefined) found.push({ arg, op: "gte", value: raw.gte });
+    if (raw.lt !== undefined) found.push({ arg, op: "lt", value: raw.lt });
+    if (raw.lte !== undefined) found.push({ arg, op: "lte", value: raw.lte });
+
+    const [only, ...rest] = found;
+    if (only === undefined || rest.length > 0) {
+      ctx.addIssue({
+        code: "custom",
+        message: `Condition must specify exactly one operator (${CONDITION_OPERATORS.join(", ")}); found ${found.length === 0 ? "none" : found.map((c) => c.op).join(", ")}`,
+      });
+      return z.NEVER;
+    }
+    return only;
+  });
+
+// ---------------------------------------------------------------------------
+// Rules
+// ---------------------------------------------------------------------------
+
+export const ApprovalConfigSchema = z.strictObject({
+  /** How long a granted approval stays valid. Kept short by design (max 1h). */
+  ttl_seconds: z.number().int().min(1).max(3600),
+  /** Approvals are always single-use in v0.1. */
+  single_use: z.literal(true).default(true),
+});
+
+export type ApprovalConfig = z.infer<typeof ApprovalConfigSchema>;
+
+const ruleBase = {
+  id: RuleIdSchema,
+  server: ServerIdSchema,
+  tools: z.array(ToolPatternSchema).min(1).max(256),
+  conditions: z.array(ConditionSchema).max(64).optional(),
+  reason: z.string().min(1).max(512),
+};
+
+export const DenyRuleSchema = z.strictObject({ ...ruleBase, effect: z.literal("deny") });
+export const AllowRuleSchema = z.strictObject({ ...ruleBase, effect: z.literal("allow") });
+export const ApprovalRuleSchema = z.strictObject({
+  ...ruleBase,
+  effect: z.literal("require_approval"),
+  approval: ApprovalConfigSchema,
+});
+
+export const RuleSchema = z.discriminatedUnion("effect", [DenyRuleSchema, ApprovalRuleSchema, AllowRuleSchema]);
+
+export type Rule = z.infer<typeof RuleSchema>;
+export type RuleEffect = Rule["effect"];
+
+// ---------------------------------------------------------------------------
+// Servers & credentials
+// ---------------------------------------------------------------------------
+
+export const CredentialSourceSchema = z.discriminatedUnion("from", [
+  z.strictObject({ from: z.literal("env"), key: EnvVarNameSchema }),
+  z.strictObject({ from: z.literal("file"), path: z.string().min(1).max(1024) }),
+]);
+
+export const ServerSchema = z.strictObject({
+  command: z.string().min(1).max(1024),
+  args: z.array(z.string().max(4096)).max(256).default([]),
+  /** Map of downstream env var name -> where GateZero reads the secret from. */
+  credentials: z.record(EnvVarNameSchema, CredentialSourceSchema).default({}),
+});
+
+export type ServerConfig = z.infer<typeof ServerSchema>;
+
+// ---------------------------------------------------------------------------
+// Audit (validated here because it lives in the policy file; used by src/audit)
+// ---------------------------------------------------------------------------
+
+/** Built-in detectors only: policies cannot supply regular expressions (no ReDoS). */
+export const DetectorNameSchema = z.enum(DETECTOR_NAMES);
+
+export const AuditConfigSchema = z.strictObject({
+  sink: z.literal("file"),
+  path: z.string().min(1).max(1024),
+  /** Hash chaining is mandatory (tamper-evident logs). */
+  hash_chain: z.literal(true),
+  redact: z
+    .strictObject({
+      keys: z.array(z.string().min(1).max(128)).max(256).default([]),
+      detectors: z
+        .array(DetectorNameSchema)
+        .max(DETECTOR_NAMES.length)
+        .default([])
+        .refine((list) => new Set(list).size === list.length, "Duplicate detector"),
+    })
+    .optional(),
+});
+
+export type AuditConfig = z.infer<typeof AuditConfigSchema>;
+
+// ---------------------------------------------------------------------------
+// Policy document
+// ---------------------------------------------------------------------------
+
+export const PolicySchema = z
+  .strictObject({
+    version: z.literal(1),
+    name: z.string().min(1).max(128),
+    description: z.string().max(1024).optional(),
+    /** Only "deny" is accepted: GateZero is fail-closed. */
+    default: z.literal("deny"),
+    servers: z.record(ServerIdSchema, ServerSchema),
+    rules: z.array(RuleSchema).max(1000),
+    audit: AuditConfigSchema.optional(),
+  })
+  .superRefine((policy, ctx) => {
+    const seen = new Set<string>();
+    policy.rules.forEach((rule, index) => {
+      if (seen.has(rule.id)) {
+        ctx.addIssue({ code: "custom", message: `Duplicate rule id "${rule.id}"`, path: ["rules", index, "id"] });
+      }
+      seen.add(rule.id);
+      if (!Object.hasOwn(policy.servers, rule.server)) {
+        ctx.addIssue({
+          code: "custom",
+          message: `Rule "${rule.id}" references unknown server "${rule.server}"`,
+          path: ["rules", index, "server"],
+        });
+      }
+    });
+  });
+
+export type Policy = z.infer<typeof PolicySchema>;

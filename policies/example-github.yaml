@@ -1,0 +1,88 @@
+# GateZero Core — example policy for a GitHub MCP server (DRAFT SCHEMA, v0.1)
+#
+# Evaluation semantics (deterministic, no LLM):
+#   1. Explicit `deny` rules are checked first — a deny match always wins.
+#   2. Then `require_approval` rules, then `allow` rules.
+#   3. If nothing matches, `default` applies (must be `deny`).
+#   4. Any error while loading or evaluating this file => DENY (fail-closed).
+#
+# Tool matching: exact names or simple globs (`*` = any chars, no regex).
+
+version: 1
+name: github-example
+description: Read freely, approve writes, never delete.
+
+default: deny
+
+servers:
+  github:
+    # Downstream MCP server GateZero proxies to (stdio).
+    command: npx
+    args: ["-y", "@modelcontextprotocol/server-github"]
+    # Credentials are referenced, never inlined. GateZero injects them into the
+    # downstream process only after a call is authorized; the agent never sees them.
+    credentials:
+      GITHUB_PERSONAL_ACCESS_TOKEN:
+        from: env            # env | file (future: keychain, vault)
+        key: GATEZERO_GITHUB_TOKEN
+
+rules:
+  # ---- Explicit deny: destructive operations, never allowed ----
+  - id: deny-destructive
+    effect: deny
+    server: github
+    tools:
+      - "delete_*"
+      - "*_delete"
+      - delete_repository
+      - delete_branch
+      - delete_file
+    reason: Destructive GitHub operations are prohibited.
+
+  # ---- Require human approval: writes and PRs ----
+  - id: approve-writes
+    effect: require_approval
+    server: github
+    tools:
+      - create_or_update_file
+      - push_files
+      - create_branch
+      - create_issue
+      - update_issue
+      - add_issue_comment
+      - create_pull_request
+      - create_pull_request_review
+      - merge_pull_request
+    approval:
+      ttl_seconds: 300        # approval expires after 5 minutes
+      single_use: true        # bound to tool + SHA-256(canonical args); usable once
+    reason: Write operations require a human approval.
+
+  # ---- Allow: read-only tools ----
+  - id: allow-reads
+    effect: allow
+    server: github
+    tools:
+      - "get_*"
+      - "list_*"
+    # Optional deterministic argument constraints (draft): all must hold to match.
+    conditions:
+      - arg: owner
+        in: ["my-org"]
+    reason: Read-only access to my-org repositories.
+
+audit:
+  sink: file
+  path: ./logs/gatezero-audit.jsonl
+  hash_chain: true            # each entry stores SHA-256 of the previous entry
+  redact:
+    keys: ["token", "authorization", "password", "secret", "api_key"]
+    # Built-in, bounded detectors only (no user-supplied regex => no ReDoS).
+    detectors:
+      - github_token
+      - openai_key
+      - anthropic_key
+      - aws_access_key
+      - jwt
+      - private_key
+      - email

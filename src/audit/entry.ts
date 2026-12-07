@@ -1,0 +1,101 @@
+/**
+ * Audit entry format, hashing and single-line validation. Shared by the
+ * logger (startup resume) and the verifier so both apply identical rules.
+ */
+import { z } from "zod";
+import { canonicalJson, sha256Hex } from "../utils/canonical.js";
+
+export const GENESIS_HASH = "0".repeat(64);
+
+export const AUDIT_EVENT_TYPES = [
+  "decision",
+  "approval_requested",
+  "approval_granted",
+  "approval_denied",
+  "approval_expired",
+  "execution_result",
+  "gateway_error",
+] as const;
+
+export type AuditEventType = (typeof AUDIT_EVENT_TYPES)[number];
+
+export const DECISION_EFFECTS = ["allow", "deny", "require_approval"] as const;
+export type DecisionEffect = (typeof DECISION_EFFECTS)[number];
+
+const HashSchema = z.string().regex(/^[0-9a-f]{64}$/, "Must be a lowercase hex SHA-256 digest");
+/** Exactly the format produced by `Date.prototype.toISOString()` (UTC). */
+const IsoUtcSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/, "Must be an ISO-8601 UTC timestamp");
+
+/** Event fields supplied by the caller (everything except chain metadata). */
+export const AuditEventSchema = z.strictObject({
+  eventType: z.enum(AUDIT_EVENT_TYPES),
+  requestId: z.string().min(1).max(256),
+  server: z.string().max(256),
+  tool: z.string().max(256),
+  agentId: z.string().max(256).optional(),
+  userId: z.string().max(256).optional(),
+  policyHash: z.string().max(128),
+  effect: z.enum(DECISION_EFFECTS).optional(),
+  matchedRuleId: z.string().max(256).nullable().optional(),
+  reason: z.string(),
+  arguments: z.unknown(),
+  evaluationMs: z.number().nonnegative().optional(),
+});
+
+export const AuditEntrySchema = z.strictObject({
+  ...AuditEventSchema.shape,
+  seq: z.number().int().min(1),
+  timestamp: IsoUtcSchema,
+  prevHash: HashSchema,
+  entryHash: HashSchema,
+});
+
+export type AuditEvent = z.infer<typeof AuditEventSchema>;
+export type AuditEntry = z.infer<typeof AuditEntrySchema>;
+export type UnhashedAuditEntry = Omit<AuditEntry, "entryHash">;
+
+/** `entryHash = sha256Hex(canonicalJson(entry without entryHash))`. */
+export function computeEntryHash(entry: UnhashedAuditEntry): string {
+  return sha256Hex(canonicalJson(entry));
+}
+
+export type LineCheck = { readonly ok: true; readonly entry: AuditEntry } | { readonly ok: false; readonly reason: string };
+
+/**
+ * Validate one log line in isolation: JSON, schema, canonical byte form and
+ * self-hash. (Linkage to neighbouring lines is checked by the caller.)
+ */
+export function checkEntryLine(line: string): LineCheck {
+  if (line.length === 0) return { ok: false, reason: "Empty line" };
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return { ok: false, reason: "Line is not valid JSON" };
+  }
+
+  const result = AuditEntrySchema.safeParse(parsed);
+  if (!result.success) {
+    const first = result.error.issues[0];
+    const where = first && first.path.length > 0 ? `${first.path.map(String).join(".")}: ` : "";
+    return { ok: false, reason: `Entry does not match schema (${where}${first?.message ?? "invalid"})` };
+  }
+  const entry = result.data;
+
+  // Lines are written in canonical form; any other byte form means the line
+  // was edited (even if it would still parse to the same object).
+  let canonical: string;
+  try {
+    canonical = canonicalJson(parsed);
+  } catch {
+    return { ok: false, reason: "Entry cannot be canonicalized" };
+  }
+  if (canonical !== line) return { ok: false, reason: "Line is not in canonical form" };
+
+  const { entryHash, ...unhashed } = entry;
+  if (computeEntryHash(unhashed) !== entryHash) return { ok: false, reason: "entryHash mismatch (entry was modified)" };
+  if (entry.seq === 1 && entry.prevHash !== GENESIS_HASH) return { ok: false, reason: "First entry must link to the genesis hash" };
+
+  return { ok: true, entry };
+}

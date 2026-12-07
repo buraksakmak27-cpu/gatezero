@@ -43,6 +43,7 @@ import { evaluatePolicy, type PolicyDecision } from "../policy/evaluator.js";
 import type { LoadedPolicy } from "../policy/loader.js";
 import type { DownstreamTools } from "./downstream.js";
 import { createResponseScrubber, type Scrubber } from "./scrub.js";
+import { VERSION } from "../version.js";
 
 /** The subset of AuditLogger the gateway needs (eases testing). */
 export interface AuditSink {
@@ -146,7 +147,12 @@ export class Gateway {
 
   /** Proxy tools/list, scrubbing anything secret-looking from the listing. */
   async listTools(params: ListToolsRequest["params"], signal?: AbortSignal): Promise<ListToolsResult> {
-    const result = await this.#o.downstream.listTools(params, { signal });
+    let result: ListToolsResult;
+    try {
+      result = await this.#o.downstream.listTools(params, { signal });
+    } catch (err: unknown) {
+      throw new Error(`Downstream tools/list failed: ${this.#scrub.text(errorMessage(err)).slice(0, 1000)}`);
+    }
     return this.#scrub(result) as ListToolsResult;
   }
 
@@ -486,7 +492,7 @@ export function delegationFromMeta(meta: unknown): { readonly present: boolean; 
 }
 
 /** Wrap a Gateway in an MCP server exposing only `tools` (list + call). */
-export function createGatewayServer(gateway: Gateway, info = { name: "gatezero", version: "0.1.0" }): Server {
+export function createGatewayServer(gateway: Gateway, info = { name: "gatezero", version: VERSION }): Server {
   const server = new Server(info, { capabilities: { tools: {} } });
   server.setRequestHandler(ListToolsRequestSchema, (request, extra) => gateway.listTools(request.params, extra.signal));
   server.setRequestHandler(CallToolRequestSchema, (request, extra) => {

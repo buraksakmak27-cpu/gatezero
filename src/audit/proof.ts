@@ -24,6 +24,7 @@ import { canonicalJson, sha256Hex } from "../utils/canonical.js";
 import { AUDIT_EVENT_TYPES, DECISION_EFFECTS, checkEntryLine, type AuditEntry, type AuditEventType, type DecisionEffect } from "./entry.js";
 import { KEY_ID_PATTERN, SignedCheckpointSchema, loadPublicKey } from "./signing.js";
 import { verifyAuditLines, type VerifyOptions } from "./verifier.js";
+import { VERSION } from "../version.js";
 
 export const PROOF_BUNDLE_VERSION = "1.0";
 /** Refuse to load audit logs / bundles larger than this into memory. */
@@ -85,7 +86,7 @@ export interface ExportProofOptions {
   readonly metadata?: Readonly<Record<string, string>>;
   /** Clock injection (default `new Date()`). */
   readonly now?: () => Date;
-  /** Generator version recorded in the bundle (default "0.1.0"). */
+  /** Generator version recorded in the bundle (default: the GateZero version). */
   readonly generatorVersion?: string;
 }
 
@@ -179,7 +180,7 @@ export async function exportProofBundle(options: ExportProofOptions): Promise<Pr
   const body = {
     bundleVersion: PROOF_BUNDLE_VERSION,
     generatedAt: (options.now ?? (() => new Date()))().toISOString(),
-    generator: { name: "gatezero-core" as const, version: options.generatorVersion ?? "0.1.0" },
+    generator: { name: "gatezero-core" as const, version: options.generatorVersion ?? VERSION },
     metadata: { ...metadata.data },
     publicKeyPem: key?.publicKeyPem ?? null,
     keyId: key?.keyId ?? null,

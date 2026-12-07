@@ -195,7 +195,7 @@ describe("concurrency", () => {
     expect(entries.map((e) => e.seq)).toEqual(Array.from({ length: 50 }, (_, i) => i + 1));
     expect(new Set(entries.map((e) => e.prevHash)).size).toBe(50);
     expect(await verifyAuditLog(path)).toMatchObject({ valid: true, entryCount: 50, lastHash: logger.lastHash });
-  });
+  }, 15_000); // 50 sequential fsyncs: Windows disk load can exceed the 5 s default
 
   it("a rejected event in the middle of a burst does not break the chain", async () => {
     const path = join(await tempDir(), "audit.jsonl");

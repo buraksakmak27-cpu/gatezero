@@ -7,6 +7,8 @@
  *                [--slack-webhook-env <ENV>] [--slack-signing-secret-env <ENV>]
  *                [--signing-key-env <ENV> | --signing-key-file <path>]
  *                [--delegation-root-key <root.pub>]...
+ *   gatezero serve --policy <path> --server <serverId> --port <port> --auth-token-env <ENV>
+ *                [--host 127.0.0.1] [...all gatezero run options]
  *   gatezero keygen --out-dir <dir> [--force]
  *   gatezero verify-audit --file <path> [--public-key <path>] [--require-signatures]
  *                [--checkpoint <path>] [--expected-last-hash <hex>]
@@ -69,8 +71,10 @@ import { loadPolicyFromFile } from "./policy/loader.js";
 import type { Policy } from "./policy/schema.js";
 import { connectDownstream, type DownstreamConnection } from "./proxy/downstream.js";
 import { createGatewayServer, Gateway } from "./proxy/gateway.js";
+import { VERSION } from "./version.js";
+import { isLoopbackHost, startHttpGateway, type HttpGateway } from "./proxy/http-gateway.js";
 
-export const VERSION = "0.1.0";
+export { VERSION };
 const DEFAULT_TOKEN_ENV = "GATEZERO_APPROVAL_TOKEN";
 
 export interface CliIO {
@@ -89,6 +93,9 @@ Usage:
                [--slack-webhook-env <ENV>] [--slack-signing-secret-env <ENV>]
                [--signing-key-env <ENV> | --signing-key-file <path>]
                [--delegation-root-key <root.pub>]...
+  gatezero serve --policy <path> --server <serverId> --port <port> --auth-token-env <ENV>
+               [--host 127.0.0.1] [...all gatezero run options]
+               MCP over Streamable HTTP at http://<host>:<port>/mcp (Bearer auth)
   gatezero keygen --out-dir <dir> [--force]
   gatezero verify-audit --file <path> [--public-key <path>] [--require-signatures]
                [--checkpoint <path>] [--expected-last-hash <hex>]
@@ -209,19 +216,40 @@ function redactionFrom(policy: Policy): RedactionConfig {
   return { keys: redact.keys, detectors: redact.detectors };
 }
 
-async function runCommand(args: readonly string[], io: CliIO): Promise<number> {
-  const { values } = parse(args, {
-    policy: { type: "string" },
-    server: { type: "string" },
-    "approval-port": { type: "string" },
-    "approval-token-env": { type: "string" },
-    "webhook-url": { type: "string" },
-    "slack-webhook-env": { type: "string" },
-    "slack-signing-secret-env": { type: "string" },
-    "signing-key-env": { type: "string" },
-    "signing-key-file": { type: "string" },
-    "delegation-root-key": { type: "string", multiple: true },
-  });
+/** Flags shared by `run` (stdio) and `serve` (Streamable HTTP). */
+const GATEWAY_FLAGS = {
+  policy: { type: "string" },
+  server: { type: "string" },
+  "approval-port": { type: "string" },
+  "approval-token-env": { type: "string" },
+  "webhook-url": { type: "string" },
+  "slack-webhook-env": { type: "string" },
+  "slack-signing-secret-env": { type: "string" },
+  "signing-key-env": { type: "string" },
+  "signing-key-file": { type: "string" },
+  "delegation-root-key": { type: "string", multiple: true },
+} as const satisfies Record<string, OptionSpec>;
+
+type GatewayFlagValues = ParsedValues<typeof GATEWAY_FLAGS>;
+
+/** Everything `run` and `serve` share: one Gateway and the services around it. */
+interface GatewayStack {
+  readonly gateway: Gateway;
+  readonly audit: AuditLogger;
+  readonly downstream: DownstreamConnection;
+  readonly approvalApi: ApprovalServer;
+}
+
+/**
+ * Build the complete enforcement stack (policy, secrets, signed audit log,
+ * approvals, breaker, delegation keys, downstream connection, Gateway).
+ * Returns an exit code on any failure (fail-closed: nothing is served).
+ */
+async function startGatewayStack(values: GatewayFlagValues, io: CliIO, log: (message: string) => void): Promise<GatewayStack | number> {
+  const fail = (message: string): number => {
+    log(`startup failed (fail-closed): ${message}`);
+    return 1;
+  };
   if (values["signing-key-env"] !== undefined && values["signing-key-file"] !== undefined) {
     throw new UsageError("Use only one of --signing-key-env or --signing-key-file");
   }
@@ -231,11 +259,6 @@ async function runCommand(args: readonly string[], io: CliIO): Promise<number> {
   const port = Number(portText);
   if (!/^\d+$/.test(portText) || port > 65535) throw new UsageError(`Invalid --approval-port: ${portText}`);
 
-  const log = (message: string): void => void io.stderr.write(`[gatezero] ${message}\n`);
-  const fail = (message: string): number => {
-    log(`startup failed (fail-closed): ${message}`);
-    return 1;
-  };
 
   // 1. Policy
   const loadResult = await loadPolicyFromFile(policyPath);
@@ -244,6 +267,7 @@ async function runCommand(args: readonly string[], io: CliIO): Promise<number> {
   const { policy } = loaded;
   const server = Object.hasOwn(policy.servers, serverId) ? policy.servers[serverId] : undefined;
   if (server === undefined) return fail(`server "${serverId}" is not defined in the policy`);
+  if (server.transport === "http") log(`downstream "${serverId}" is a remote Streamable HTTP server: ${new URL(server.url).origin}`);
   if (policy.audit === undefined) return fail("the policy must define an `audit` section");
   const baseDir = dirname(policyPath);
 
@@ -376,10 +400,10 @@ async function runCommand(args: readonly string[], io: CliIO): Promise<number> {
     });
   } catch (err: unknown) {
     await approvalApi.close();
-    return fail(`cannot start downstream server "${serverId}": ${errorMessage(err)}`);
+    return fail(`cannot ${server.transport === "http" ? "connect to" : "start"} downstream server "${serverId}": ${errorMessage(err)}`);
   }
 
-  // 7. Gateway over stdio
+  // 7. The one Gateway (same pipeline for stdio and HTTP)
   if (rootKeys.length > 0) log(`delegation root keys trusted: ${rootKeys.map((k) => k.keyId).join(", ")}`);
   const gateway = new Gateway({
     loaded,
@@ -393,7 +417,6 @@ async function runCommand(args: readonly string[], io: CliIO): Promise<number> {
     breaker,
     delegation: { trustedRootKeys: rootKeys },
   });
-  const mcpServer = createGatewayServer(gateway);
 
   log(`GateZero ${VERSION} | policy ${policy.name} (sha256 ${loaded.policyHash.slice(0, 16)}...) | server ${serverId}`);
   log(`audit log: ${audit.path} (resuming at seq ${audit.seq})`);
@@ -423,27 +446,16 @@ async function runCommand(args: readonly string[], io: CliIO): Promise<number> {
     log(`  approve from another terminal: gatezero approve list --url ${approvalApi.url} --token-env ${tokenEnv}`);
   }
 
-  let finish: (() => void) | undefined;
-  const stopped = new Promise<void>((resolveStop) => {
-    finish = resolveStop;
-  });
-  const stop = (): void => finish?.();
-  process.once("SIGINT", stop);
-  process.once("SIGTERM", stop);
-  process.stdin.once("end", stop);
-  mcpServer.onclose = stop;
 
-  await mcpServer.connect(new StdioServerTransport());
-  await stopped;
+  return { gateway, audit, downstream, approvalApi };
+}
 
-  log("shutting down");
-  process.off("SIGINT", stop);
-  process.off("SIGTERM", stop);
+async function closeStack(stack: GatewayStack, extra: [string, () => Promise<void>][], log: (message: string) => void): Promise<void> {
   const steps: [string, () => Promise<void>][] = [
-    ["mcp server", () => mcpServer.close()],
-    ["downstream", () => downstream.close()],
-    ["approval server", () => approvalApi.close()],
-    ["audit log", () => audit.flush()],
+    ...extra,
+    ["downstream", () => stack.downstream.close()],
+    ["approval server", () => stack.approvalApi.close()],
+    ["audit log", () => stack.audit.flush()],
   ];
   for (const [name, step] of steps) {
     try {
@@ -452,6 +464,98 @@ async function runCommand(args: readonly string[], io: CliIO): Promise<number> {
       log(`error closing ${name}: ${errorMessage(err)}`);
     }
   }
+}
+
+/** Resolve on SIGINT / SIGTERM (and any extra trigger). */
+function waitForShutdown(register?: (stop: () => void) => void): { stopped: Promise<void>; dispose: () => void } {
+  let finish: (() => void) | undefined;
+  const stopped = new Promise<void>((resolveStop) => {
+    finish = resolveStop;
+  });
+  const stop = (): void => finish?.();
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
+  register?.(stop);
+  return {
+    stopped,
+    dispose: () => {
+      process.off("SIGINT", stop);
+      process.off("SIGTERM", stop);
+    },
+  };
+}
+
+async function runCommand(args: readonly string[], io: CliIO): Promise<number> {
+  const { values } = parse(args, GATEWAY_FLAGS);
+  const log = (message: string): void => void io.stderr.write(`[gatezero] ${message}\n`);
+  const stack = await startGatewayStack(values, io, log);
+  if (typeof stack === "number") return stack;
+
+  const mcpServer = createGatewayServer(stack.gateway);
+  const shutdown = waitForShutdown((stop) => {
+    process.stdin.once("end", stop);
+    mcpServer.onclose = stop;
+  });
+  await mcpServer.connect(new StdioServerTransport());
+  await shutdown.stopped;
+
+  log("shutting down");
+  shutdown.dispose();
+  await closeStack(stack, [["mcp server", () => mcpServer.close()]], log);
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// serve (Streamable HTTP)
+// ---------------------------------------------------------------------------
+
+async function serveCommand(args: readonly string[], io: CliIO): Promise<number> {
+  const { values } = parse(args, {
+    ...GATEWAY_FLAGS,
+    port: { type: "string" },
+    host: { type: "string" },
+    "auth-token-env": { type: "string" },
+  });
+  const portText = required(values.port, "--port");
+  const port = Number(portText);
+  if (!/^\d+$/.test(portText) || port > 65535) throw new UsageError(`Invalid --port: ${portText}`);
+  const authEnv = required(values["auth-token-env"], "--auth-token-env");
+  const host = values.host ?? "127.0.0.1";
+  const log = (message: string): void => void io.stderr.write(`[gatezero] ${message}\n`);
+  const fail = (message: string): number => {
+    log(`startup failed (fail-closed): ${message}`);
+    return 1;
+  };
+
+  // Validate the client token BEFORE anything else starts.
+  const authToken = io.env[authEnv];
+  if (authToken === undefined || authToken.length === 0) return fail(`environment variable ${authEnv} (MCP client Bearer token) is not set`);
+  if (authToken.length < MIN_TOKEN_LENGTH) return fail(`Bearer token in ${authEnv} must be at least ${MIN_TOKEN_LENGTH} characters`);
+  if (authToken === (values["approval-token-env"] !== undefined ? io.env[values["approval-token-env"]] : undefined)) {
+    return fail("the MCP client token and the approval token must be different (agents must never be able to approve)");
+  }
+
+  const stack = await startGatewayStack(values, io, log);
+  if (typeof stack === "number") return stack;
+
+  let http: HttpGateway;
+  try {
+    http = await startHttpGateway({ gateway: stack.gateway, authToken, host, port, log, serverInfo: { name: "gatezero", version: VERSION } });
+  } catch (err: unknown) {
+    await closeStack(stack, [], log);
+    return fail(`cannot listen on ${host}:${port}: ${errorMessage(err)}`);
+  }
+  log(`MCP Streamable HTTP endpoint: ${http.url} (Authorization: Bearer token from ${authEnv})`);
+  if (!isLoopbackHost(host)) {
+    log(`WARNING: bound to non-loopback address ${host} over PLAIN HTTP. Put a TLS-terminating reverse proxy in front;`);
+    log("         the Bearer token and all tool traffic are otherwise sent unencrypted.");
+  }
+
+  const shutdown = waitForShutdown();
+  await shutdown.stopped;
+  log("shutting down");
+  shutdown.dispose();
+  await closeStack(stack, [["http gateway", () => http.close()]], log);
   return 0;
 }
 
@@ -1088,6 +1192,8 @@ export async function main(argv: readonly string[], io: CliIO = defaultIO()): Pr
   const [command, ...args] = argv;
   try {
     switch (command) {
+      case "serve":
+        return await serveCommand(args, io);
       case "run":
         return await runCommand(args, io);
       case "verify-audit":
@@ -1143,7 +1249,7 @@ function isEntryPoint(): boolean {
 
 if (isEntryPoint()) {
   const argv = process.argv.slice(2);
-  const stdio = argv[0] === "run" || argv[0] === "learn";
+  const stdio = argv[0] === "run" || argv[0] === "serve" || argv[0] === "learn";
   if (stdio) {
     // stdout is reserved for MCP frames: route any stray console output to stderr.
     console.log = console.error;

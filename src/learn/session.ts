@@ -18,6 +18,7 @@ import { DETECTOR_NAMES } from "../audit/detectors.js";
 import { resolveCredentials } from "../config/secrets.js";
 import { connectDownstream, type DownstreamConnection } from "../proxy/downstream.js";
 import { createResponseScrubber } from "../proxy/scrub.js";
+import { VERSION } from "../version.js";
 import type { ObservedTool, ToolAnnotations } from "./generator.js";
 
 export interface LearnSessionOptions {
@@ -62,7 +63,7 @@ export async function startLearnSession(options: LearnSessionOptions): Promise<L
   const scrub = createResponseScrubber(secrets, [...DETECTOR_NAMES]);
 
   const downstream: DownstreamConnection = await connectDownstream({
-    config: { command: options.command, args: [...options.args], credentials: {}, require_delegation: false },
+    config: { transport: "stdio", command: options.command, args: [...options.args], credentials: {}, require_delegation: false },
     secrets,
     parentEnv: env,
     stderr: options.stderr ?? "inherit",
@@ -78,7 +79,7 @@ export async function startLearnSession(options: LearnSessionOptions): Promise<L
     tools.set(name, { ...prev, ...annotations });
   };
 
-  const server = new Server({ name: "gatezero-learn", version: "0.1.0" }, { capabilities: { tools: {} } });
+  const server = new Server({ name: "gatezero-learn", version: VERSION }, { capabilities: { tools: {} } });
   server.setRequestHandler(ListToolsRequestSchema, async (request, extra) => {
     const result = await downstream.listTools(request.params, { signal: extra.signal });
     for (const tool of result.tools) record(tool.name, annotationsOf(tool.annotations));

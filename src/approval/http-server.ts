@@ -86,6 +86,15 @@ export function generateApprovalToken(): string {
 
 const digest = (value: string): Buffer => createHash("sha256").update(value, "utf8").digest();
 
+/**
+ * Bearer verifier shared by the approval server and the HTTP MCP gateway:
+ * constant-time, and the expected token is held only as its SHA-256 digest.
+ */
+export function createBearerVerifier(token: string): (authorizationHeader: string | undefined) => boolean {
+  const expected = digest(token);
+  return (header) => tokenMatches(header, expected);
+}
+
 /** Constant-time token check (hashing first equalizes lengths). */
 function tokenMatches(header: string | undefined, expectedDigest: Buffer): boolean {
   if (typeof header !== "string") return false;

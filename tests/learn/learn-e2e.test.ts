@@ -95,7 +95,7 @@ describe("e2e: gatezero learn", () => {
     expect(rules["allow-reads"]).toEqual(expect.arrayContaining(["get_repo"]));
     expect(rules["approve-writes"]).toEqual(expect.arrayContaining(["create_issue"]));
     expect(rules["deny-destructive"]).toEqual(expect.arrayContaining(["delete_*"]));
-    expect(policy.servers["mock"]?.credentials).toEqual({ MOCK_API_TOKEN: { from: "env", key: "MOCK_API_TOKEN" } });
+    expect(policy.servers["mock"]).toMatchObject({ transport: "stdio", credentials: { MOCK_API_TOKEN: { from: "env", key: "MOCK_API_TOKEN" } } });
     expect(run.stderr()).toContain("LEARN MODE --passthrough: NO POLICY IS ENFORCED");
     // Downstream got only the passed-through credential, not unrelated env.
     const startup = events.find((e) => e.event === "startup");

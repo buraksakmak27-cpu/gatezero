@@ -1,6 +1,6 @@
 # GateZero Core — Engineering & Security Invariants
 
-GateZero Core (v0.1) is an open-source, deterministic MCP (Model Context Protocol)
+GateZero Core (v0.2) is an open-source, deterministic MCP (Model Context Protocol)
 authorization gateway ("AI Agent Action Control"). It sits between an AI agent and
 downstream MCP servers and decides, for every tool call, whether it is allowed,
 denied, or held for human approval.
@@ -65,8 +65,8 @@ rejected, even if it makes a feature easier to build.
 - Clean modular architecture — one responsibility per module:
   - `src/policy/`   — deterministic policy loader & evaluator
   - `src/audit/`    — hash-chained logger & redactor
-  - `src/approval/` — human-in-the-loop & argument hash binding
-  - `src/proxy/`    — MCP stdio proxy gateway
+  - `src/approval/` — human-in-the-loop & argument hash binding (approval API, web console, Slack)
+  - `src/proxy/`    — MCP gateway: one `Gateway` enforcement pipeline, stdio (`run`) and Streamable HTTP (`serve`) front ends, stdio/HTTP downstream clients
   - `src/config/`   — schemas & secret handling
   - `src/utils/`    — shared primitives (canonical JSON + SHA-256 used by audit and approval hashing)
   - `src/delegation/` — Ed25519 delegation chains: token issuance, scope attenuation, chain verifier

@@ -2,27 +2,40 @@
 
 **The deterministic, fail-closed authorization layer for AI agents (MCP).**
 
-GateZero sits between an AI agent and an MCP server. Every `tools/call` is checked against a YAML policy before it reaches the server: it is **allowed**, **denied**, or **paused until a human approves that exact call**. Every decision is written to a hash-chained audit log. The agent never holds the downstream API credentials.
+GateZero sits between an AI agent and an MCP server. Every `tools/call` is checked against a YAML policy before it reaches the server: it is **allowed**, **denied**, or **paused until a human approves that exact call**. Every decision is written to a hash-chained, optionally Ed25519-signed audit log. The agent never holds the downstream API credentials.
 
 Policy decisions are made by plain code, not by a model: the same call against the same policy always gets the same answer. If anything goes wrong — invalid policy, missing credential, audit log not writable, internal error — the call is denied.
 
 ```
-AI agent (Claude Desktop, Cursor, ...)
-   │  MCP over stdio
+AI agent (Claude Desktop, Cursor, any MCP client)
+   │  MCP over stdio (gatezero run)  or  Streamable HTTP + Bearer token (gatezero serve)
    ▼
-GateZero ── policy check (pure function, no LLM, no I/O)
+GateZero ── circuit breaker / kill-switch ── delegation chain ── policy check (pure function, no LLM, no I/O)
    │
    ├── deny ─────────────► isError result, server never called
    ├── allow ────────────► forward ─┐
-   └── require_approval ─► human approves/denies via local API
+   └── require_approval ─► human approves/denies (web console, Slack button, CLI, API)
                              └── approved: bound to tool + SHA-256(args) + TTL, single use ─┐
                                                                                             ▼
-                                       downstream MCP server (spawned with ONLY its own credentials)
+                     downstream MCP server: local process (stdio, ONLY its own credentials)
+                                            or remote Streamable HTTP (secret headers injected)
                                                                                             │
    ◄── response scrubbed of credentials & secret patterns ◄─────────────────────────────────┘
 
-   every step ──► append-only, SHA-256 hash-chained, redacted audit log (JSONL)
+   every step ──► append-only, SHA-256 hash-chained, redacted, Ed25519-signed audit log (JSONL)
 ```
+
+## What's in v0.2.0
+
+| Capability | Commands |
+|---|---|
+| Deterministic policy engine + starter policies (GitHub, filesystem, Postgres) | `gatezero run`, `gatezero serve` |
+| Ed25519-signed audit logs, signed checkpoints, offline proof bundles | `keygen`, `checkpoint`, `verify-audit`, `export-proof`, `verify-proof` |
+| Multi-agent delegation chains with strict scope narrowing | `token mint`, `token delegate`, `token verify` |
+| Blast-radius circuit breaker, rate limits, global kill-switch | `kill-switch status / trip / reset` |
+| Draft policy generator from observed tool names | `learn` |
+| One-click approvals: local web console + signed Slack buttons | `run` / `serve` with `--slack-*` flags |
+| stdio and Streamable HTTP, both towards the agent and towards the server | `run` (stdio), `serve` (HTTP), `transport: http` in the policy |
 
 ## Quickstart (60 seconds)
 
@@ -51,7 +64,7 @@ npm run demo
 attacker edits line 3 ("deny" → "allow") in a copy:  TAMPERING DETECTED  line 3: entryHash mismatch
 ```
 
-## Use it with Claude Desktop / Cursor
+## Use it with Claude Desktop / Cursor (stdio)
 
 GateZero is not on npm yet; run it from your clone (`npm run build` first).
 
@@ -100,7 +113,7 @@ audit:
     detectors: [github_token, openai_key, anthropic_key, aws_access_key, jwt, private_key, email]
 ```
 
-The example uses the reference `@modelcontextprotocol/server-github`. Any stdio MCP server works the same way: point `command`/`args` at it and write rules for its tool names.
+The example uses the reference `@modelcontextprotocol/server-github`. Any stdio MCP server works the same way: point `command`/`args` at it and write rules for its tool names. For a remote server, see [Streamable HTTP](#streamable-http). You can also generate a first draft with [`gatezero learn`](#generating-a-draft-policy-gatezero-learn).
 
 **Starter policies** (every file in `policies/` is loaded and checked by the test suite):
 
@@ -135,29 +148,9 @@ The filesystem and Postgres templates spell out their limits in comments. Policy
 }
 ```
 
-On Windows use escaped paths (`"C:\\Users\\you\\gatezero\\dist\\cli.js"`). Generate an approval token with `node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"`.
+On Windows use escaped paths (`"C:\\Users\\you\\gatezero\\dist\\cli.js"`). Generate a token with `node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"`.
 
-**3. Approve or deny from a second terminal:**
-
-```bash
-export GATEZERO_APPROVAL_TOKEN=<same token>
-node dist/cli.js approve list   --url http://127.0.0.1:4777
-node dist/cli.js approve decide <approvalId> --allow --approver alice --url http://127.0.0.1:4777
-node dist/cli.js approve decide <approvalId> --deny  --approver alice --url http://127.0.0.1:4777 --comment "not today"
-```
-
-Approvers see redacted arguments only.
-
-**Get notified in Slack.** Create a Slack [Incoming Webhook](https://api.slack.com/messaging/webhooks), put its URL in an environment variable, and pass the *variable name*. The URL is never passed as an argument, so it doesn't show up in `ps`:
-
-```json
-"args": [ "...", "--slack-webhook-env", "GATEZERO_SLACK_WEBHOOK_URL" ],
-"env":  { "GATEZERO_SLACK_WEBHOOK_URL": "https://hooks.slack.com/services/…", "...": "..." }
-```
-
-Each approval request posts a Block Kit message with the server, tool, rule, reason, agent, expiry, the redacted arguments, and copy-paste `gatezero approve decide <id> --allow` / `--deny` commands. Agent-controlled text is escaped, so an injected argument can't trigger `@channel` or render a disguised link. For any other system, `--webhook-url https://…` POSTs the redacted request as JSON. With either notifier, a notification that can't be delivered (non-2xx, redirect, timeout) **denies** the request.
-
-**Long approvals.** While a call waits for a human, GateZero sends an MCP `notifications/progress` every 10 seconds ("Waiting for human approval (approvalId: …, expires in Ns)") if the client sent a `progressToken`. Clients that reset their request timeout on progress stay connected for the full approval TTL. Clients that don't send a token or ignore progress still time out after their own limit; the approval is then cancelled and the call never runs.
+**3. Approve or deny** from the web console at `http://127.0.0.1:4777/`, from Slack, or from the CLI (see [Approving calls](#approving-calls)).
 
 **4. Verify the audit log at any time:**
 
@@ -166,36 +159,157 @@ node dist/cli.js verify-audit --file policies/logs/gatezero-audit.jsonl
 # exit 0 = intact chain, exit 1 = tampered/corrupted (prints the first bad line)
 ```
 
+## Approving calls
+
+Every `run` / `serve` process starts a local approval server on `127.0.0.1` (`--approval-port`, random by default). It requires the approval token (`--approval-token-env`, or an ephemeral token printed on stderr) and checks the `Host` header. Approvers see **redacted arguments only**.
+
+**Web console.** Open `http://127.0.0.1:<approval-port>/` and paste the approval token. It lists pending approvals with a live TTL countdown, the redacted arguments, and Approve / Deny buttons, and shows the kill-switch state with Trip / Reset buttons. The page contains no secrets and loads nothing external. The token is kept in the browser tab's `sessionStorage` and sent only as an `Authorization` header. A strict CSP allows only the page's own script and style, by SHA-256 hash, and all data is rendered as text, never as HTML.
+
+**CLI.**
+
+```bash
+export GATEZERO_APPROVAL_TOKEN=<same token>
+node dist/cli.js approve list   --url http://127.0.0.1:4777
+node dist/cli.js approve decide <approvalId> --allow --approver alice --url http://127.0.0.1:4777
+node dist/cli.js approve decide <approvalId> --deny  --approver alice --url http://127.0.0.1:4777 --comment "not today"
+```
+
+**Slack.** Create a Slack [Incoming Webhook](https://api.slack.com/messaging/webhooks), put its URL in an environment variable and pass the *variable name* (`--slack-webhook-env GATEZERO_SLACK_WEBHOOK_URL`), so the URL never shows up in `ps`. Each approval request posts a Block Kit message with the server, tool, rule, reason, agent, expiry, redacted arguments and copy-paste `approve decide` commands. Agent-controlled text is escaped, so an injected argument can't trigger `@channel` or render a disguised link.
+
+For **one-click Approve / Deny buttons**, also pass your Slack app's signing secret through `--slack-signing-secret-env <ENV>`. Then point the app's *Interactivity Request URL* at `POST /webhooks/slack/interactions` on the approval server. That server only listens on `127.0.0.1`, so Slack can reach it only through a tunnel or reverse proxy. Every request is verified before anything is parsed: HMAC-SHA256 over the exact raw body, a ±5-minute replay window, constant-time comparison. Decisions are recorded as `slack:<userId>:<username>`, and the original message is updated with the outcome.
+
+For any other system, `--webhook-url https://…` POSTs the redacted request as JSON. With any notifier configured, a notification that can't be delivered (non-2xx, redirect, timeout) **denies** the request.
+
+**Long approvals.** While a call waits for a human, GateZero sends an MCP `notifications/progress` every 10 seconds if the client sent a `progressToken`. Clients that reset their request timeout on progress stay connected for the full approval TTL. Other clients time out after their own limit; the approval is then cancelled and the call never runs.
+
+## Streamable HTTP
+
+**Expose GateZero over HTTP** (for remote agents, or several agents sharing one gateway):
+
+```bash
+export GATEZERO_MCP_TOKEN=$(node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))")
+node dist/cli.js serve --policy policies/example-github.yaml --server github \
+  --port 8080 --auth-token-env GATEZERO_MCP_TOKEN --approval-token-env GATEZERO_APPROVAL_TOKEN
+# MCP endpoint: http://127.0.0.1:8080/mcp   (Authorization: Bearer $GATEZERO_MCP_TOKEN)
+```
+
+`serve` accepts every `run` option and runs the **same** `Gateway` (breaker → delegation → policy → audit → approval → scrubbing). All HTTP sessions share one instance, so limits, the kill-switch and consecutive-deny tracking apply across agents.
+
+- **Bearer token:** required on every request. It must be at least 32 characters, is compared in constant time, and must differ from the approval token.
+- **Bind address:** `127.0.0.1` by default, with a `Host` check against DNS rebinding. `--host 0.0.0.0` (or any non-loopback address) prints a warning. Put a TLS-terminating reverse proxy in front: `serve` itself speaks plain HTTP.
+- **Limits:** a 1 MiB body cap, header and request-receive timeouts, at most 64 concurrent sessions, and idle sessions closed after 30 minutes.
+
+**Remote downstream servers.** Set `transport: http` on a server (omitting `transport` keeps the stdio default, so v0.1 policies are unchanged):
+
+```yaml
+servers:
+  remote-github:
+    transport: http
+    url: https://mcp.example.com/mcp        # https only; http:// only for 127.0.0.1 / [::1] / localhost
+    headers:
+      Authorization: { from: env, key: REMOTE_MCP_TOKEN, prefix: "Bearer " }   # resolved at startup
+      X-Team: platform                                                          # static, non-secret
+```
+
+- **Credential headers** (`Authorization`, `Cookie`, anything with `token`, `key`, `secret`, `auth`, …) must use a `{ from: env | file }` reference; inline values are rejected by the schema.
+- **Header hygiene:** CR/LF in names or values, transport-controlled headers (`Host`, `Mcp-Session-Id`, …) and credentials or fragments in the URL are rejected.
+- **No leaking:** redirects to another origin are not followed. Injected secret values are scrubbed from results *and* from error messages.
+
+## Signed audit logs and proof bundles
+
+```bash
+node dist/cli.js keygen --out-dir ./keys                       # Ed25519, private key written 0600
+node dist/cli.js run ... --signing-key-file ./keys/gatezero-signing.key
+node dist/cli.js checkpoint --file audit.jsonl --signing-key-file ./keys/gatezero-signing.key --out cp.json
+node dist/cli.js verify-audit --file audit.jsonl --public-key ./keys/gatezero-signing.pub --require-signatures --checkpoint cp.json
+node dist/cli.js export-proof --file audit.jsonl --public-key ./keys/gatezero-signing.pub --checkpoint cp.json --out proof.json
+node dist/cli.js verify-proof --bundle proof.json --public-key ./keys/gatezero-signing.pub
+```
+
+- **Signed entries:** each entry's hash is signed, so someone who edits the log and rebuilds the hash chain still fails verification at the first line.
+- **Checkpoints:** a signed checkpoint (`seq`, last hash, policy hash) stored outside the gateway host also detects truncation.
+- **Proof bundles:** `export-proof` refuses to export a log that does not verify. The resulting bundle can be checked offline by an auditor who only has the public key.
+
+## Delegation chains (multi-agent)
+
+A human or orchestrator mints a root grant for an agent; that agent can delegate a **narrower** grant to a sub-agent, and so on (max depth 5). Each hop:
+- is signed by the previous subject's Ed25519 key;
+- can only narrow servers, tools, expiry and depth.
+
+```bash
+node dist/cli.js token mint --signing-key root.key --principal alice@example.com --subject planner \
+  --subject-key planner.pub --servers github --tools "get_*,create_issue" --ttl 3600 --out chain.json
+node dist/cli.js token delegate --chain chain.json --signing-key planner.key --subject coder \
+  --subject-key coder.pub --servers github --tools "get_*" --ttl 600 --out chain.json
+node dist/cli.js token verify --chain chain.json --delegation-root-key root.pub --server github --tool get_repo
+```
+
+The agent sends the chain in `_meta.gatezero.delegation`. Start the gateway with `--delegation-root-key root.pub`; set `require_delegation: true` on a server to make a chain mandatory. A valid chain records the root principal and the full chain path in the audit log. **It never overrides a policy `deny` or skips `require_approval`.**
+
+## Circuit breaker and kill-switch
+
+```yaml
+limits:
+  max_calls_per_minute: 60
+  max_consecutive_denies: 5        # trips the breaker: stays tripped until reset
+  cooldown_seconds: 0              # 0 / omitted = manual reset only (fail-closed)
+  tool_limits:
+    - { tools: ["create_*"], max_calls: 10, window_seconds: 3600 }
+```
+
+- **Ordering:** limits are checked before anything is forwarded, atomically under concurrency.
+- **Auto-trip:** repeated denies (probing, runaway loops) trip the breaker.
+- **Manual kill-switch:** the console, the CLI or `POST /kill-switch/trip` freezes every agent call and immediately denies all pending approvals.
+
+```bash
+node dist/cli.js kill-switch trip --reason "agent misbehaving" --actor alice --url http://127.0.0.1:4777
+node dist/cli.js kill-switch reset --actor alice --url http://127.0.0.1:4777
+```
+
+## Generating a draft policy (`gatezero learn`)
+
+```bash
+node dist/cli.js learn --server github --out github.yaml --credential-env GITHUB_PERSONAL_ACCESS_TOKEN \
+  -- npx -y @modelcontextprotocol/server-github
+```
+
+Point your MCP client at this command. Learn mode is **observe-only by default**: it proxies `tools/list` and records the tool names, but **denies every `tools/call`** (the requested name is still recorded).
+
+On exit it writes a conservative, schema-validated draft:
+- destructive names → `deny`;
+- read-only names → `allow`;
+- everything else → `require_approval`;
+- `default: deny` plus starter limits.
+
+Only tool **names** are recorded, never argument values. `--passthrough` forwards calls without any policy, for development only, and prints a warning banner. Learn mode is never part of `run` or `serve`. Always review the draft before use.
+
 ## Security guarantees
 
-All guarantees are enforced in code and covered by the test suite (439 Vitest tests, including end-to-end tests that spawn the real CLI and a real MCP server over stdio).
+All guarantees are enforced in code and covered by the test suite (765 Vitest tests). It includes end-to-end tests that spawn the real CLI against real MCP servers over stdio and Streamable HTTP.
 
 | Guarantee | What it means | Where it's tested |
 |---|---|---|
-| **Fail-closed** | Invalid/unknown policy keys, `default: allow`, missing credentials, a corrupted audit chain → the gateway refuses to start. At runtime, any evaluation error, audit-write failure or internal error → the call is denied and never forwarded. | `tests/policy/loader.test.ts`, `tests/proxy/cli.test.ts`, `tests/proxy/gateway.test.ts`, e2e #8 |
-| **Deterministic policy** | Evaluation is a pure function: no LLM, no network, no clock, no user regex (ReDoS-safe glob and fixed operators). Precedence is `deny > require_approval > allow > default deny`. A decision typically takes 0.05–0.2 ms; CI asserts p95 < 5 ms on a 500-rule policy. | `tests/policy/evaluator.test.ts`, `conditions.test.ts`, `performance.test.ts` |
-| **Zero-bypass credentials** | Secrets are resolved from env/files and injected only into the downstream server's process, which gets a minimal environment (no `GATEZERO_APPROVAL_TOKEN`, no unrelated variables). Responses are scrubbed of credential values (raw, JSON-escaped, URL-encoded, base64) and secret patterns before the agent sees them. | `tests/config/secrets.test.ts`, `tests/proxy/env-scrub.test.ts`, e2e #7 |
-| **SHA-256 approval binding** | An approval is valid only for the same server + tool + SHA-256 of RFC 8785-canonical arguments, within its TTL, once. Hashes are compared in constant time. A mismatched use revokes the approval. The approval API binds to 127.0.0.1, requires a bearer token and checks the Host header. | `tests/approval/store.test.ts`, `http-server.test.ts`, e2e #4–6 |
-| **Hash-chained audit log** | Every decision, approval event, result and error is appended as canonical JSON with `prevHash`/`entryHash`. Writes are serialized; arguments are redacted before hashing. Any modified, deleted, reordered or inserted line is reported by line number. | `tests/audit/tamper.test.ts` (every single-character edit), `logger.test.ts`, e2e #9 |
+| **Fail-closed** | The gateway refuses to start on any of these: invalid or unknown policy keys, `default: allow`, a missing credential, a corrupted audit chain, a weak or missing token, a plaintext remote URL. At runtime, any evaluation error, audit-write failure, breaker trip or internal error denies the call and nothing is forwarded. | `tests/policy/`, `tests/proxy/cli.test.ts`, `tests/proxy/gateway.test.ts`, `tests/limits/` |
+| **Deterministic policy** | Evaluation is a pure function: no LLM, no network, no clock, no user regex (ReDoS-safe glob and fixed operators). Precedence is `deny > require_approval > allow > default deny`. A decision typically takes 0.05–0.2 ms; CI asserts p95 < 5 ms on a 500-rule policy. | `tests/policy/evaluator.test.ts`, `performance.test.ts` |
+| **Zero-bypass credentials** | Secrets are resolved from env/files at startup and injected only into the downstream process env or the outbound HTTP headers. Responses and errors are scrubbed of credential values (raw, JSON-escaped, URL-encoded, base64) and secret patterns. | `tests/config/`, `tests/proxy/env-scrub.test.ts`, `tests/proxy/http-e2e.test.ts` |
+| **SHA-256 approval binding** | An approval is valid only for the same server + tool + SHA-256 of RFC 8785-canonical arguments, within its TTL, once. Comparisons are constant-time. Every approval channel (console, Slack, CLI) goes through the same store. | `tests/approval/`, `tests/proxy/e2e.test.ts` |
+| **Tamper-evident audit log** | Every decision and event is appended as canonical JSON with `prevHash`/`entryHash`, redacted before hashing, and optionally Ed25519-signed. Signed checkpoints catch truncation, and proof bundles verify offline. | `tests/audit/` (every single-character edit is detected) |
 
 ## Current scope and roadmap
 
-**v0.1 (this release)**
-- One downstream MCP server per `gatezero run` process, stdio transport.
-- Approvals by CLI or HTTP API, with optional Slack / generic webhook notifications. Slack messages carry copy-paste commands, not interactive buttons.
-- MCP progress keepalive during approval waits (clients must send a `progressToken` and reset their timeout on progress).
-- Only `tools/list` and `tools/call` are proxied. Resources, prompts and other MCP features are not exposed.
-- Approvals are kept in memory: restarting GateZero drops pending approvals (they are effectively denied).
-- Anyone holding the approval token can approve, under any `approverId`. There is no per-approver identity yet.
-- `agentId` in the audit log is the MCP client's self-reported name.
-- The hash chain detects edits, deletions and reordering, but not someone with write access rewriting the whole file or truncating the newest entries. Use `verify-audit --expected-last-hash` with a hash stored elsewhere to catch truncation.
+**v0.2.0 (this release): known limits**
+- One downstream MCP server per gateway process. Only `tools/list` and `tools/call` are proxied; resources, prompts and other MCP features are not exposed.
+- Approvals and breaker state are kept in memory. Restarting GateZero drops pending approvals (they are effectively denied) and clears a tripped kill-switch.
+- Anyone holding the approval token can approve, under any `approverId`; Slack approvals carry the Slack user id. There is no per-approver identity or role model yet.
+- `agentId` in the audit log is the MCP client's self-reported name, unless a delegation chain is present. Delegation chains prove who *granted* a scope, not who *presents* it: a stolen chain can be replayed until it expires.
+- `gatezero serve` speaks plain HTTP. Terminate TLS in front of it for anything but loopback. All HTTP clients share one Bearer token.
 - Credential scrubbing catches exact values and common encodings, not arbitrary transformations (e.g. reversed or split across outputs).
 - GateZero enforces policy on tool calls. It does not detect prompt injection itself, and it does not sandbox the downstream server.
 
-**v0.2 (planned)**
-- **Slack interactive approvals** (Approve/Deny buttons). This needs a Slack app with a signed request endpoint, which a local loopback server can't receive without a relay.
-- **Signed audit checkpoints** (HMAC/Ed25519) with external anchoring, so a full rewrite or truncation is detectable.
-- Per-approver tokens/identity, a persistent approval store, Streamable HTTP transport, and an npm package.
+**v0.3 (planned)**
+- **Proof-of-Possession for delegation chains:** the presenting agent signs each request with its subject key, so a stolen chain is useless.
+- **Persistent approval store** (and persistent breaker state) that survives restarts.
+- **npm publish** (`npx gatezero`), plus per-approver tokens/identity.
 
 ## Development
 

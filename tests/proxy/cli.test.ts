@@ -122,7 +122,7 @@ describe("usage errors", () => {
   it("--version prints to stdout", async () => {
     const io = captureIO();
     expect(await main(["--version"], io)).toBe(0);
-    expect(io.out()).toBe("0.1.0\n");
+    expect(io.out()).toBe("0.2.0\n");
   });
 });
 
@@ -515,5 +515,45 @@ describe("gatezero kill-switch status | trip | reset", () => {
     expect(await main(["kill-switch", "trip", "--actor", "a", "--url", server.url], captureIO(env))).toBe(2);
     expect(await main(["kill-switch", "reset", "--url", server.url], captureIO(env))).toBe(2);
     expect(await main(["kill-switch", "explode", "--url", server.url], captureIO(env))).toBe(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v0.2: gatezero serve (startup is fail-closed)
+// ---------------------------------------------------------------------------
+
+describe("gatezero serve: fail-closed startup", () => {
+  const base = ["serve", "--policy", "unused.yaml", "--server", "mock"];
+  const strong = "s".repeat(40);
+
+  it("usage errors (exit 2): missing --port, missing --auth-token-env, invalid port", async () => {
+    expect(await main([...base, "--auth-token-env", "T"], captureIO({ T: strong }))).toBe(2);
+    expect(await main([...base, "--port", "8080"], captureIO({ T: strong }))).toBe(2);
+    expect(await main([...base, "--port", "99999", "--auth-token-env", "T"], captureIO({ T: strong }))).toBe(2);
+  });
+
+  it("refuses to start (exit 1) without a strong, distinct client token", async () => {
+    const missing = captureIO({});
+    expect(await main([...base, "--port", "0", "--auth-token-env", "T"], missing)).toBe(1);
+    expect(missing.err()).toMatch(/T \(MCP client Bearer token\) is not set/);
+
+    const weak = captureIO({ T: "too-short" });
+    expect(await main([...base, "--port", "0", "--auth-token-env", "T"], weak)).toBe(1);
+    expect(weak.err()).toMatch(/at least 32 characters/);
+    expect(weak.err()).not.toContain("too-short");
+
+    const same = captureIO({ T: strong, A: strong });
+    expect(await main([...base, "--port", "0", "--auth-token-env", "T", "--approval-token-env", "A"], same)).toBe(1);
+    expect(same.err()).toMatch(/must be different/);
+  });
+
+  it("refuses a policy whose http downstream is plaintext to a public host", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "gatezero-serve-"));
+    dirs.push(dir);
+    const policyPath = join(dir, "policy.yaml");
+    await writeFile(policyPath, `version: 1\nname: t\ndefault: deny\nservers:\n  mock:\n    transport: http\n    url: http://example.com/mcp\nrules: []\naudit: { sink: file, path: ./a.jsonl, hash_chain: true }\n`);
+    const io = captureIO({ T: strong });
+    expect(await main(["serve", "--policy", policyPath, "--server", "mock", "--port", "0", "--auth-token-env", "T"], io)).toBe(1);
+    expect(io.err()).toMatch(/startup failed \(fail-closed\).*loopback/s);
   });
 });

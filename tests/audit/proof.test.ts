@@ -18,6 +18,7 @@ import {
 } from "../../src/audit/index.js";
 import { canonicalJson, sha256Hex } from "../../src/utils/canonical.js";
 import { event, loggerOptions, tempDir } from "./helpers.js";
+import { VERSION } from "../../src/version.js";
 
 const PAIR = generateSigningKeyPair();
 const KEY = signingKeyFromPem(PAIR.privateKeyPem);
@@ -60,7 +61,7 @@ describe("exportProofBundle", () => {
     expect(bundle).toMatchObject({
       bundleVersion: "1.0",
       generatedAt: "2026-12-31T23:59:59.000Z",
-      generator: { name: "gatezero-core", version: "0.1.0" },
+      generator: { name: "gatezero-core", version: VERSION },
       metadata: { system: "prod-gateway", period: "2026-Q4" },
       keyId: PAIR.keyId,
       checkpoint: { seq: 6, keyId: PAIR.keyId },

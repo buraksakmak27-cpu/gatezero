@@ -186,7 +186,11 @@ export const CredentialSourceSchema = z.discriminatedUnion("from", [
   z.strictObject({ from: z.literal("file"), path: z.string().min(1).max(1024) }),
 ]);
 
-export const ServerSchema = z.strictObject({
+const RequireDelegationSchema = z.boolean().default(false);
+
+/** Local stdio server, spawned by GateZero (the default transport). */
+export const StdioServerSchema = z.strictObject({
+  transport: z.literal("stdio"),
   command: z.string().min(1).max(1024),
   args: z.array(z.string().max(4096)).max(256).default([]),
   /** Map of downstream env var name -> where GateZero reads the secret from. */
@@ -195,9 +199,113 @@ export const ServerSchema = z.strictObject({
    * Every call to this server must carry a valid delegation chain
    * (`_meta.gatezero.delegation`) rooted in a trusted key. Default false.
    */
-  require_delegation: z.boolean().default(false),
+  require_delegation: RequireDelegationSchema,
 });
 
+// --- Remote Streamable HTTP servers ----------------------------------------
+
+const LOOPBACK_HOSTNAMES: ReadonlySet<string> = new Set(["127.0.0.1", "[::1]", "localhost"]);
+
+/**
+ * Downstream URL guard (SSRF / plaintext): https only, except plain http to
+ * an explicit loopback host. No credentials or fragments in the URL (secrets
+ * belong in `headers` secret references, never inline in the YAML).
+ */
+export const DownstreamUrlSchema = z
+  .string()
+  .min(1)
+  .max(2048)
+  .superRefine((value, ctx) => {
+    let url: URL;
+    try {
+      url = new URL(value);
+    } catch {
+      ctx.addIssue({ code: "custom", message: "Must be an absolute URL" });
+      return;
+    }
+    if (url.protocol === "http:") {
+      if (!LOOPBACK_HOSTNAMES.has(url.hostname.toLowerCase())) {
+        ctx.addIssue({ code: "custom", message: "Plain http:// is only allowed for loopback hosts (127.0.0.1, [::1], localhost); use https://" });
+      }
+    } else if (url.protocol !== "https:") {
+      ctx.addIssue({ code: "custom", message: "Must use https:// (or http:// to a loopback host)" });
+    }
+    if (url.username !== "" || url.password !== "") {
+      ctx.addIssue({ code: "custom", message: "Credentials in the URL are not allowed; use a secret header reference" });
+    }
+    if (url.hash !== "") ctx.addIssue({ code: "custom", message: "URL fragments are not allowed" });
+  });
+
+/** Headers the MCP transport or HTTP itself controls; a policy must not override them. */
+export const RESERVED_HEADER_NAMES: ReadonlySet<string> = new Set([
+  "host", "content-length", "content-type", "transfer-encoding", "connection", "keep-alive", "upgrade", "te", "trailer",
+  "accept", "accept-encoding", "expect", "mcp-session-id", "mcp-protocol-version", "last-event-id", "origin",
+]);
+
+/** Header names whose value is a credential: they must come from a secret reference. */
+const SENSITIVE_HEADER = /authorization|cookie|token|secret|password|passwd|api[-_]?key|auth|session|signature/i;
+
+/** RFC 9110 token characters. Checked in the record refinement so errors name the header. */
+const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$/;
+const HeaderNameSchema = z.string().min(1).max(128).refine(notForbiddenKey, FORBIDDEN_KEY_MESSAGE);
+
+/** Static header text: printable, no CR/LF (header injection). */
+const HeaderTextSchema = z.string().max(4096).regex(/^[	 -~]*$/, "Header values must be printable ASCII without line breaks");
+
+/** A secret reference with an optional static prefix, e.g. `prefix: "Bearer "`. */
+export const HeaderSecretSchema = z.discriminatedUnion("from", [
+  z.strictObject({ from: z.literal("env"), key: EnvVarNameSchema, prefix: HeaderTextSchema.max(64).optional() }),
+  z.strictObject({ from: z.literal("file"), path: z.string().min(1).max(1024), prefix: HeaderTextSchema.max(64).optional() }),
+]);
+
+export const HeaderValueSchema = z.union([HeaderTextSchema.min(1), HeaderSecretSchema]);
+
+export const HttpServerSchema = z.strictObject({
+  transport: z.literal("http"),
+  url: DownstreamUrlSchema,
+  /** Extra request headers: static text, or secrets resolved at startup (never inlined in YAML). */
+  headers: z
+    .record(HeaderNameSchema, HeaderValueSchema)
+    .default({})
+    .superRefine((headers, ctx) => {
+      const names = Object.keys(headers);
+      if (names.length > 32) ctx.addIssue({ code: "custom", message: "At most 32 headers" });
+      const seen = new Set<string>();
+      for (const name of names) {
+        const lower = name.toLowerCase();
+        if (!HEADER_NAME.test(name)) ctx.addIssue({ code: "custom", path: [name], message: "Must be a valid HTTP header name" });
+        if (RESERVED_HEADER_NAMES.has(lower)) {
+          ctx.addIssue({ code: "custom", path: [name], message: "This header is controlled by the MCP transport and cannot be set" });
+        }
+        if (seen.has(lower)) ctx.addIssue({ code: "custom", path: [name], message: "Duplicate header (header names are case-insensitive)" });
+        seen.add(lower);
+        if (typeof headers[name] === "string" && SENSITIVE_HEADER.test(name)) {
+          ctx.addIssue({
+            code: "custom",
+            path: [name],
+            message: "Credential headers must use a secret reference ({ from: env | file }), never an inline value",
+          });
+        }
+      }
+    }),
+  require_delegation: RequireDelegationSchema,
+});
+
+/**
+ * A downstream server. `transport` defaults to "stdio", so v0.1 policies
+ * (no `transport` key) parse unchanged.
+ */
+export const ServerSchema = z.preprocess(
+  (value) =>
+    typeof value === "object" && value !== null && !Array.isArray(value) && !Object.hasOwn(value, "transport")
+      ? { ...value, transport: "stdio" }
+      : value,
+  z.discriminatedUnion("transport", [StdioServerSchema, HttpServerSchema]),
+);
+
+export type StdioServerConfig = z.infer<typeof StdioServerSchema>;
+export type HttpServerConfig = z.infer<typeof HttpServerSchema>;
+export type HeaderSecret = z.infer<typeof HeaderSecretSchema>;
 export type ServerConfig = z.infer<typeof ServerSchema>;
 
 // ---------------------------------------------------------------------------

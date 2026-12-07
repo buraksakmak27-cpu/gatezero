@@ -14,7 +14,7 @@ import { readFile, stat } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { inspect } from "node:util";
 import type { z } from "zod";
-import type { CredentialSourceSchema, Policy } from "../policy/schema.js";
+import type { CredentialSourceSchema, HttpServerConfig, Policy, ServerConfig } from "../policy/schema.js";
 
 export type CredentialSource = z.infer<typeof CredentialSourceSchema>;
 
@@ -28,7 +28,8 @@ export type SecretIssueCode =
   | "FILE_UNREADABLE"
   | "FILE_NOT_REGULAR"
   | "FILE_TOO_LARGE"
-  | "FILE_EMPTY";
+  | "FILE_EMPTY"
+  | "HEADER_UNSAFE";
 
 export interface SecretIssue {
   /** Downstream env var the secret was meant for, e.g. GITHUB_PERSONAL_ACCESS_TOKEN. */
@@ -143,6 +144,54 @@ export async function resolveCredentials(
   return seal(values);
 }
 
+/** Prefix of the secret-map keys used for HTTP header secrets. */
+export const HEADER_SECRET_PREFIX = "header:";
+
+/** Characters allowed in an HTTP header value (no CR/LF/NUL: header injection). */
+const SAFE_HEADER_VALUE = /^[	 -~]*$/;
+
+/**
+ * Resolve the secrets of one server config:
+ * - stdio: its `credentials` (keyed by downstream env var name);
+ * - http: the secret header references (keyed `header:<Header-Name>`).
+ * Values are scrubbed from every response either way.
+ */
+export async function resolveServerSecrets(server: ServerConfig, options: SecretResolverOptions = {}): Promise<ResolvedSecrets> {
+  if (server.transport === "stdio") return resolveCredentials(server.credentials, options);
+  const refs: Record<string, CredentialSource> = {};
+  for (const [name, value] of Object.entries(server.headers)) {
+    if (typeof value === "string") continue;
+    refs[`${HEADER_SECRET_PREFIX}${name}`] = value.from === "env" ? { from: "env", key: value.key } : { from: "file", path: value.path };
+  }
+  const secrets = await resolveCredentials(refs, options);
+  const unsafe = Object.keys(secrets).filter((name) => !SAFE_HEADER_VALUE.test(secrets[name] ?? ""));
+  if (unsafe.length > 0) {
+    throw new SecretResolutionError(
+      unsafe.map((credential) => ({
+        credential,
+        code: "HEADER_UNSAFE" as const,
+        message: "secret contains characters not allowed in an HTTP header (line breaks or non-ASCII)",
+      })),
+    );
+  }
+  return secrets;
+}
+
+/** Build the outbound headers of an HTTP server from its config and resolved secrets. */
+export function buildHttpHeaders(server: HttpServerConfig, secrets: ResolvedSecrets): Record<string, string> {
+  const headers: Record<string, string> = {};
+  for (const [name, value] of Object.entries(server.headers)) {
+    if (typeof value === "string") {
+      headers[name] = value;
+      continue;
+    }
+    const secret = secrets[`${HEADER_SECRET_PREFIX}${name}`];
+    if (secret === undefined) throw new SecretResolutionError([{ credential: `${HEADER_SECRET_PREFIX}${name}`, code: "ENV_MISSING", message: "secret header was not resolved" }]);
+    headers[name] = `${value.prefix ?? ""}${secret}`;
+  }
+  return headers;
+}
+
 /** Resolve the credentials of one server declared in a policy. */
 export async function resolveServerCredentials(
   policy: Policy,
@@ -156,5 +205,5 @@ export async function resolveServerCredentials(
   }
   const server = policy.servers[serverId];
   if (server === undefined) throw new Error("unreachable");
-  return resolveCredentials(server.credentials, options);
+  return resolveServerSecrets(server, options);
 }

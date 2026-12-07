@@ -48,7 +48,9 @@ describe("example-github.yaml", () => {
       ["approve-writes", "require_approval"],
       ["allow-reads", "allow"],
     ]);
-    expect(policy.servers["github"]?.credentials["GITHUB_PERSONAL_ACCESS_TOKEN"]).toEqual({
+    const github = policy.servers["github"];
+    expect(github?.transport).toBe("stdio");
+    expect(github?.transport === "stdio" ? github.credentials["GITHUB_PERSONAL_ACCESS_TOKEN"] : undefined).toEqual({
       from: "env",
       key: "GATEZERO_GITHUB_TOKEN",
     });
@@ -71,7 +73,7 @@ describe("example-github.yaml", () => {
 describe("parsePolicy", () => {
   it("accepts a minimal policy and applies defaults", () => {
     const { policy } = unwrapPolicy(parsePolicy(MINIMAL_POLICY));
-    expect(policy.servers["github"]).toEqual({ command: "npx", args: [], credentials: {}, require_delegation: false });
+    expect(policy.servers["github"]).toEqual({ transport: "stdio", command: "npx", args: [], credentials: {}, require_delegation: false });
     expect(policy.rules).toEqual([]);
   });
 

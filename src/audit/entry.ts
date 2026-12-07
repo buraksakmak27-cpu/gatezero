@@ -4,6 +4,7 @@
  */
 import { z } from "zod";
 import { canonicalJson, sha256Hex } from "../utils/canonical.js";
+import { KEY_ID_PATTERN, SIGNATURE_PATTERN } from "./signing.js";
 
 export const GENESIS_HASH = "0".repeat(64);
 
@@ -48,13 +49,21 @@ export const AuditEntrySchema = z.strictObject({
   timestamp: IsoUtcSchema,
   prevHash: HashSchema,
   entryHash: HashSchema,
+  /**
+   * Optional Ed25519 signature over `entryHash` (v0.2). Not part of the
+   * hashed body, so hash-chain and signature verification stay separate;
+   * unsigned v0.1 entries remain valid.
+   */
+  keyId: z.string().regex(KEY_ID_PATTERN, "Must be a 16-char lowercase hex key id").optional(),
+  signature: z.string().regex(SIGNATURE_PATTERN, "Must be a base64url Ed25519 signature").optional(),
 });
 
 export type AuditEvent = z.infer<typeof AuditEventSchema>;
 export type AuditEntry = z.infer<typeof AuditEntrySchema>;
-export type UnhashedAuditEntry = Omit<AuditEntry, "entryHash">;
+/** The hashed body: everything except `entryHash` and the signature fields. */
+export type UnhashedAuditEntry = Omit<AuditEntry, "entryHash" | "keyId" | "signature">;
 
-/** `entryHash = sha256Hex(canonicalJson(entry without entryHash))`. */
+/** `entryHash = sha256Hex(canonicalJson(entry without entryHash, keyId, signature))`. */
 export function computeEntryHash(entry: UnhashedAuditEntry): string {
   return sha256Hex(canonicalJson(entry));
 }
@@ -93,7 +102,10 @@ export function checkEntryLine(line: string): LineCheck {
   }
   if (canonical !== line) return { ok: false, reason: "Line is not in canonical form" };
 
-  const { entryHash, ...unhashed } = entry;
+  if ((entry.keyId === undefined) !== (entry.signature === undefined)) {
+    return { ok: false, reason: "keyId and signature must appear together" };
+  }
+  const { entryHash, keyId: _keyId, signature: _signature, ...unhashed } = entry;
   if (computeEntryHash(unhashed) !== entryHash) return { ok: false, reason: "entryHash mismatch (entry was modified)" };
   if (entry.seq === 1 && entry.prevHash !== GENESIS_HASH) return { ok: false, reason: "First entry must link to the genesis hash" };
 

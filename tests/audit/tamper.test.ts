@@ -28,7 +28,7 @@ function expectFailureAt(result: VerifyResult, line: number): void {
 describe("tamper detection", () => {
   it("baseline: untouched log verifies", async () => {
     const { path, lastHash } = await makeLog();
-    expect(await verifyAuditLog(path)).toEqual({ valid: true, entryCount: ENTRY_COUNT, lastHash });
+    expect(await verifyAuditLog(path)).toMatchObject({ valid: true, entryCount: ENTRY_COUNT, lastHash });
   });
 
   it("modifying ANY single character of any line is caught at exactly that line (exhaustive, in memory)", async () => {
@@ -137,6 +137,6 @@ describe("tamper detection", () => {
   it("an empty file is a valid empty chain", async () => {
     const path = join(await tempDir(), "empty.jsonl");
     await writeFile(path, "");
-    expect(await verifyAuditLog(path)).toEqual({ valid: true, entryCount: 0, lastHash: "0".repeat(64) });
+    expect(await verifyAuditLog(path)).toMatchObject({ valid: true, entryCount: 0, lastHash: "0".repeat(64) });
   });
 });

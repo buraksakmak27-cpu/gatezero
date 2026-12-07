@@ -10,6 +10,11 @@
  *   After a failed write the logger stays failed (the file may hold a partial
  *   line), so every later `log()` also rejects until the process restarts and
  *   re-validates the file.
+ * - With a `signer` (v0.2), every entry's entryHash is signed with Ed25519
+ *   (`keyId` + `signature` on the entry). A log is either signed by one key
+ *   or unsigned: opening a signed log without its key, an unsigned log with a
+ *   key, or a log signed by another key fails (no silent downgrade, no mixed
+ *   logs; rotate keys by starting a new audit file).
  */
 import { mkdir, open, stat } from "node:fs/promises";
 import { dirname } from "node:path";
@@ -25,6 +30,7 @@ import {
 } from "./entry.js";
 import { AuditChainError, AuditWriteError } from "./errors.js";
 import { createRedactor, redactText, type RedactionConfig } from "./redactor.js";
+import { createSignedCheckpoint, signHash, verifyHashSignature, type SignedCheckpoint, type SigningKey } from "./signing.js";
 import { verifyAuditLog } from "./verifier.js";
 
 export interface AuditLoggerOptions {
@@ -37,6 +43,8 @@ export interface AuditLoggerOptions {
   readonly fsync?: boolean;
   /** Verify the whole chain on open instead of only the last entry (default false). */
   readonly verifyOnOpen?: boolean;
+  /** Ed25519 key: sign every entry (see `loadSigningKey`). */
+  readonly signer?: SigningKey;
 }
 
 /** Size of the chunks read backwards from the end of the file when resuming. */
@@ -91,6 +99,7 @@ export class AuditLogger {
   readonly #redaction: RedactionConfig;
   readonly #now: () => Date;
   readonly #fsync: boolean;
+  readonly #signer: SigningKey | undefined;
   #seq: number;
   #lastHash: string;
   #queue: Promise<unknown> = Promise.resolve();
@@ -102,6 +111,7 @@ export class AuditLogger {
     this.#redact = createRedactor(options.redaction);
     this.#now = options.now ?? (() => new Date());
     this.#fsync = options.fsync ?? true;
+    this.#signer = options.signer;
     this.#seq = seq;
     this.#lastHash = lastHash;
   }
@@ -133,8 +143,12 @@ export class AuditLogger {
 
     if (size === 0) return new AuditLogger(options, 0, GENESIS_HASH);
 
+    const signer = options.signer;
     if (options.verifyOnOpen === true) {
-      const result = await verifyAuditLog(options.path);
+      const result = await verifyAuditLog(
+        options.path,
+        signer !== undefined ? { publicKeyPem: signer.publicKeyPem, requireSignatures: true } : {},
+      );
       if (!result.valid) {
         throw new AuditChainError(`Audit log ${options.path} failed verification at line ${result.failedLine}: ${result.reason}`);
       }
@@ -149,7 +163,28 @@ export class AuditLogger {
     }
     const check = checkEntryLine(line);
     if (!check.ok) throw new AuditChainError(`Last entry of audit log ${options.path} is invalid: ${check.reason}`);
-    return new AuditLogger(options, check.entry.seq, check.entry.entryHash);
+    const last = check.entry;
+    if (signer === undefined && last.keyId !== undefined) {
+      throw new AuditChainError(
+        `Audit log ${options.path} is signed (keyId ${last.keyId}) but no signing key is configured; refusing to append unsigned entries`,
+      );
+    }
+    if (signer !== undefined) {
+      if (last.keyId === undefined) {
+        throw new AuditChainError(
+          `Audit log ${options.path} has unsigned entries; signing cannot be enabled on an unsigned log (start a new audit file)`,
+        );
+      }
+      if (last.keyId !== signer.keyId) {
+        throw new AuditChainError(
+          `Audit log ${options.path} is signed by key ${last.keyId}, not the configured key ${signer.keyId} (start a new audit file when rotating keys)`,
+        );
+      }
+      if (!verifyHashSignature(last.entryHash, last.signature, signer)) {
+        throw new AuditChainError(`Last entry of audit log ${options.path} has an invalid signature`);
+      }
+    }
+    return new AuditLogger(options, last.seq, last.entryHash);
   }
 
   /** Sequence number of the last written entry (0 if none). */
@@ -173,6 +208,27 @@ export class AuditLogger {
     return task;
   }
 
+  /** keyId of the signing key, or null for an unsigned log. */
+  get keyId(): string | null {
+    return this.#signer?.keyId ?? null;
+  }
+
+  /**
+   * Sign the current head of the log (after every queued write). Store the
+   * result outside the log to detect later truncation or rewriting.
+   * Requires a signer.
+   */
+  checkpoint(policyHash: string): Promise<SignedCheckpoint> {
+    const signer = this.#signer;
+    if (signer === undefined) return Promise.reject(new Error("Checkpoints require a signing key"));
+    const task = this.#queue.then(() => {
+      if (this.#failure !== undefined) throw new AuditWriteError("Audit logger is in a failed state", { cause: this.#failure });
+      return createSignedCheckpoint({ seq: this.#seq, lastHash: this.#lastHash, policyHash, timestamp: this.#now() }, signer);
+    });
+    this.#queue = task.catch(() => undefined);
+    return task;
+  }
+
   /** Resolves once every queued write has settled. */
   async flush(): Promise<void> {
     await this.#queue;
@@ -188,7 +244,11 @@ export class AuditLogger {
       timestamp: this.#now().toISOString(),
       prevHash: this.#lastHash,
     };
-    const entry: AuditEntry = { ...unhashed, entryHash: computeEntryHash(unhashed) };
+    const entryHash = computeEntryHash(unhashed);
+    const entry: AuditEntry =
+      this.#signer === undefined
+        ? { ...unhashed, entryHash }
+        : { ...unhashed, entryHash, keyId: this.#signer.keyId, signature: signHash(entryHash, this.#signer) };
     return { entry, line: canonicalJson(entry) };
   }
 

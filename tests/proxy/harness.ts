@@ -118,7 +118,14 @@ const readJsonLines = async <T>(path: string): Promise<T[]> => {
   }
 };
 
-export async function startGateway(): Promise<Gateway> {
+export interface StartGatewayOptions {
+  /** Extra `gatezero run` arguments (e.g. signing flags). */
+  readonly extraArgs?: readonly string[];
+  /** Extra environment variables for the gateway process. */
+  readonly extraEnv?: Readonly<Record<string, string>>;
+}
+
+export async function startGateway(options: StartGatewayOptions = {}): Promise<Gateway> {
   const dir = await mkdtemp(join(tmpdir(), "gatezero-e2e-"));
   const auditPath = join(dir, "logs", "audit.jsonl");
   const callsFile = join(dir, "mock-calls.jsonl");
@@ -127,12 +134,13 @@ export async function startGateway(): Promise<Gateway> {
 
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: ["--import", "tsx", CLI_PATH, "run", "--policy", policyPath, "--server", "mock", "--approval-token-env", "GZ_E2E_APPROVAL_TOKEN"],
+    args: ["--import", "tsx", CLI_PATH, "run", "--policy", policyPath, "--server", "mock", "--approval-token-env", "GZ_E2E_APPROVAL_TOKEN", ...(options.extraArgs ?? [])],
     env: {
       GZ_E2E_APPROVAL_TOKEN: APPROVAL_TOKEN,
       GATEZERO_APPROVAL_TOKEN: APPROVAL_TOKEN,
       GZ_TEST_MOCK_TOKEN: MOCK_SECRET,
       UNRELATED_PARENT_SECRET: UNRELATED_SECRET,
+      ...options.extraEnv,
     },
     cwd: REPO_ROOT,
     stderr: "pipe",

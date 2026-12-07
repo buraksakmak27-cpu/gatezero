@@ -5,7 +5,15 @@
  *   gatezero run --policy <path> --server <serverId> [--approval-port <port>]
  *                [--approval-token-env <ENV>] [--webhook-url <url>]
  *                [--slack-webhook-env <ENV>]
- *   gatezero verify-audit --file <path> [--expected-last-hash <hex>]
+ *                [--signing-key-env <ENV> | --signing-key-file <path>]
+ *   gatezero keygen --out-dir <dir> [--force]
+ *   gatezero verify-audit --file <path> [--public-key <path>] [--require-signatures]
+ *                [--checkpoint <path>] [--expected-last-hash <hex>]
+ *   gatezero checkpoint --file <path> (--signing-key-env <ENV> | --signing-key-file <path>)
+ *                [--out <path>]
+ *   gatezero export-proof --file <path> --out <path> [--public-key <path>]
+ *                [--checkpoint <path>]
+ *   gatezero verify-proof --bundle <path> [--public-key <path>] [--key-id <id>]
  *   gatezero approve list --url <url> [--token-env <ENV>]
  *   gatezero approve decide <id> (--allow | --deny) --approver <name> --url <url>
  *                [--token-env <ENV>] [--comment <text>]
@@ -14,7 +22,8 @@
  * human-readable message goes to stderr.
  */
 import { realpathSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { chmod, mkdir, open, readFile, stat, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -24,7 +33,10 @@ import { ApprovalStore, type ApprovalView } from "./approval/store.js";
 import { DETECTOR_NAMES } from "./audit/detectors.js";
 import { AuditLogger } from "./audit/logger.js";
 import type { RedactionConfig } from "./audit/redactor.js";
-import { verifyAuditLog } from "./audit/verifier.js";
+import { checkEntryLine } from "./audit/entry.js";
+import { exportProofBundle, readAuditLogLines, serializeProofBundle, verifyProofBundle } from "./audit/proof.js";
+import { createSignedCheckpoint, generateSigningKeyPair, loadSigningKey, SigningKeyError, type SigningKey } from "./audit/signing.js";
+import { verifyAuditLines, verifyAuditLog, type VerifyOptions } from "./audit/verifier.js";
 import { resolveServerCredentials, SecretResolutionError } from "./config/secrets.js";
 import { loadPolicyFromFile } from "./policy/loader.js";
 import type { Policy } from "./policy/schema.js";
@@ -48,7 +60,15 @@ Usage:
   gatezero run --policy <path> --server <serverId> [--approval-port <port>]
                [--approval-token-env <ENV>] [--webhook-url <url>]
                [--slack-webhook-env <ENV>]
-  gatezero verify-audit --file <path> [--expected-last-hash <hex>]
+               [--signing-key-env <ENV> | --signing-key-file <path>]
+  gatezero keygen --out-dir <dir> [--force]
+  gatezero verify-audit --file <path> [--public-key <path>] [--require-signatures]
+               [--checkpoint <path>] [--expected-last-hash <hex>]
+  gatezero checkpoint --file <path> (--signing-key-env <ENV> | --signing-key-file <path>)
+               [--out <path>]
+  gatezero export-proof --file <path> --out <path> [--public-key <path>]
+               [--checkpoint <path>]
+  gatezero verify-proof --bundle <path> [--public-key <path>] [--key-id <id>]
   gatezero approve list --url <url> [--token-env <ENV>]
   gatezero approve decide <id> (--allow | --deny) --approver <name> --url <url>
                [--token-env <ENV>] [--comment <text>]
@@ -79,6 +99,38 @@ function required(value: string | undefined, flag: string): string {
   return value;
 }
 
+/** Read a small text file given on the command line (keys, checkpoints). */
+async function readTextFile(path: string, label: string, maxBytes = 1024 * 1024): Promise<string> {
+  let info;
+  try {
+    info = await stat(path);
+  } catch {
+    throw new Error(`cannot read ${label} ${path}`);
+  }
+  if (!info.isFile()) throw new Error(`${label} ${path} is not a regular file`);
+  if (info.size > maxBytes) throw new Error(`${label} ${path} is larger than ${maxBytes} bytes`);
+  return readFile(path, "utf8");
+}
+
+async function readJsonFile(path: string, label: string): Promise<unknown> {
+  const text = await readTextFile(path, label);
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new Error(`${label} ${path} is not valid JSON`);
+  }
+}
+
+/** --signing-key-env / --signing-key-file (mutually exclusive); undefined if neither. */
+async function signingKeyFrom(values: { "signing-key-env"?: string | boolean; "signing-key-file"?: string | boolean }, io: CliIO): Promise<SigningKey | undefined> {
+  const env = values["signing-key-env"];
+  const file = values["signing-key-file"];
+  if (typeof env === "string" && typeof file === "string") throw new UsageError("Use only one of --signing-key-env or --signing-key-file");
+  if (typeof env === "string") return loadSigningKey({ from: "env", key: env }, { env: io.env });
+  if (typeof file === "string") return loadSigningKey({ from: "file", key: resolve(file) });
+  return undefined;
+}
+
 function readToken(io: CliIO, envName: string): string {
   const token = io.env[envName];
   if (token === undefined || token.length === 0) throw new Error(`Environment variable ${envName} is not set`);
@@ -106,7 +158,12 @@ async function runCommand(args: readonly string[], io: CliIO): Promise<number> {
     "approval-token-env": { type: "string" },
     "webhook-url": { type: "string" },
     "slack-webhook-env": { type: "string" },
+    "signing-key-env": { type: "string" },
+    "signing-key-file": { type: "string" },
   });
+  if (values["signing-key-env"] !== undefined && values["signing-key-file"] !== undefined) {
+    throw new UsageError("Use only one of --signing-key-env or --signing-key-file");
+  }
   const policyPath = resolve(required(values.policy, "--policy"));
   const serverId = required(values.server, "--server");
   const portText = values["approval-port"] ?? "0";
@@ -137,14 +194,27 @@ async function runCommand(args: readonly string[], io: CliIO): Promise<number> {
     return fail(err instanceof SecretResolutionError ? err.message : `cannot resolve credentials: ${errorMessage(err)}`);
   }
 
-  // 3. Audit log (full chain verification on startup)
+  // 3. Audit log (full chain + signature verification on startup)
+  let signer: SigningKey | undefined;
+  try {
+    signer = await signingKeyFrom(values, io);
+  } catch (err: unknown) {
+    if (err instanceof UsageError) throw err;
+    return fail(err instanceof SigningKeyError ? err.message : "cannot load the signing key");
+  }
   const redaction = redactionFrom(policy);
   let audit: AuditLogger;
   try {
-    audit = await AuditLogger.open({ path: resolve(baseDir, policy.audit.path), redaction, verifyOnOpen: true });
+    audit = await AuditLogger.open({
+      path: resolve(baseDir, policy.audit.path),
+      redaction,
+      verifyOnOpen: true,
+      ...(signer !== undefined ? { signer } : {}),
+    });
   } catch (err: unknown) {
     return fail(`audit log: ${errorMessage(err)}`);
   }
+  log(signer !== undefined ? `audit entries are signed with Ed25519 key ${signer.keyId}` : "audit entries are NOT signed (pass --signing-key-file to enable)");
 
   // 4. Approval token
   const tokenEnv = values["approval-token-env"];
@@ -271,16 +341,230 @@ async function runCommand(args: readonly string[], io: CliIO): Promise<number> {
 // ---------------------------------------------------------------------------
 
 async function verifyCommand(args: readonly string[], io: CliIO): Promise<number> {
-  const { values } = parse(args, { file: { type: "string" }, "expected-last-hash": { type: "string" } });
+  const { values } = parse(args, {
+    file: { type: "string" },
+    "expected-last-hash": { type: "string" },
+    "public-key": { type: "string" },
+    "require-signatures": { type: "boolean" },
+    checkpoint: { type: "string" },
+  });
   const file = resolve(required(values.file, "--file"));
-  const expected = values["expected-last-hash"];
-  const result = await verifyAuditLog(file, expected !== undefined ? { expectedLastHash: expected } : {});
+  if (values["require-signatures"] === true && values["public-key"] === undefined) {
+    throw new UsageError("--require-signatures needs --public-key");
+  }
+  if (values.checkpoint !== undefined && values["public-key"] === undefined) throw new UsageError("--checkpoint needs --public-key");
+  const options: VerifyOptions = {
+    ...(values["expected-last-hash"] !== undefined ? { expectedLastHash: values["expected-last-hash"] } : {}),
+    ...(values["public-key"] !== undefined
+      ? { publicKeyPem: await readTextFile(resolve(values["public-key"]), "public key", 16 * 1024), requireSignatures: true }
+      : {}),
+    ...(values.checkpoint !== undefined ? { checkpoint: await readJsonFile(resolve(values.checkpoint), "checkpoint") } : {}),
+  };
+  const result = await verifyAuditLog(file, options);
   if (result.valid) {
-    io.stdout.write(`OK: audit log is valid\n  file:    ${file}\n  entries: ${result.entryCount}\n  last:    ${result.lastHash}\n`);
+    const signatures =
+      result.signatureStatus === "verified"
+        ? `verified (Ed25519 key ${result.keyId ?? "?"})`
+        : result.signatureStatus === "unverified"
+          ? "present but NOT verified (pass --public-key)"
+          : "none (unsigned log)";
+    io.stdout.write(
+      [
+        "OK: audit log is valid",
+        `  file:       ${file}`,
+        `  entries:    ${result.entryCount}`,
+        `  last:       ${result.lastHash}`,
+        `  signatures: ${signatures}`,
+        ...(result.checkpointSeq !== null ? [`  checkpoint: signed checkpoint at seq ${result.checkpointSeq} matches`] : []),
+        "",
+      ].join("\n"),
+    );
     return 0;
   }
   io.stdout.write(`INVALID: audit log failed verification\n  file:   ${file}\n  line:   ${result.failedLine}\n  reason: ${result.reason}\n`);
   return 1;
+}
+
+// ---------------------------------------------------------------------------
+// keygen
+// ---------------------------------------------------------------------------
+
+export const PRIVATE_KEY_FILE = "gatezero-signing.key";
+export const PUBLIC_KEY_FILE = "gatezero-signing.pub";
+
+async function exists(path: string): Promise<boolean> {
+  try {
+    await stat(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function keygenCommand(args: readonly string[], io: CliIO): Promise<number> {
+  const { values } = parse(args, { "out-dir": { type: "string" }, force: { type: "boolean" } });
+  const dir = resolve(required(values["out-dir"], "--out-dir"));
+  const privatePath = join(dir, PRIVATE_KEY_FILE);
+  const publicPath = join(dir, PUBLIC_KEY_FILE);
+  const force = values.force === true;
+  if (!force) {
+    for (const path of [privatePath, publicPath]) {
+      if (await exists(path)) {
+        io.stderr.write(`error: ${path} already exists; refusing to overwrite a signing key (use --force to replace it)\n`);
+        return 1;
+      }
+    }
+  }
+  const pair = generateSigningKeyPair();
+  await mkdir(dir, { recursive: true });
+  // Private key: created with mode 0600 ("wx" = never follow/overwrite unless --force).
+  const handle = await open(privatePath, force ? "w" : "wx", 0o600);
+  try {
+    await handle.writeFile(pair.privateKeyPem, "utf8");
+  } finally {
+    await handle.close();
+  }
+  await chmod(privatePath, 0o600); // also tightens a pre-existing file replaced with --force
+  await writeFile(publicPath, pair.publicKeyPem, { encoding: "utf8", mode: 0o644, flag: force ? "w" : "wx" });
+
+  io.stdout.write(
+    [
+      "Generated an Ed25519 audit signing key",
+      `  keyId:       ${pair.keyId}`,
+      `  private key: ${privatePath}  (secret: keep it on the gateway host only)`,
+      `  public key:  ${publicPath}  (share with auditors)`,
+      ...(process.platform === "win32"
+        ? ["  note: file modes are not enforced on Windows; restrict the private key with icacls."]
+        : []),
+      "",
+      "Sign every audit entry:",
+      `  gatezero run --policy <policy.yaml> --server <id> --signing-key-file ${privatePath}`,
+      "Verify signatures:",
+      `  gatezero verify-audit --file <audit.jsonl> --public-key ${publicPath} --require-signatures`,
+      "Record a signed checkpoint (store it outside the gateway host):",
+      `  gatezero checkpoint --file <audit.jsonl> --signing-key-file ${privatePath} --out <checkpoint.json>`,
+      "",
+    ].join("\n"),
+  );
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// checkpoint
+// ---------------------------------------------------------------------------
+
+async function checkpointCommand(args: readonly string[], io: CliIO): Promise<number> {
+  const { values } = parse(args, {
+    file: { type: "string" },
+    out: { type: "string" },
+    "signing-key-env": { type: "string" },
+    "signing-key-file": { type: "string" },
+  });
+  const file = resolve(required(values.file, "--file"));
+  let signer: SigningKey | undefined;
+  try {
+    signer = await signingKeyFrom(values, io);
+  } catch (err: unknown) {
+    if (err instanceof UsageError) throw err;
+    io.stderr.write(`error: ${err instanceof SigningKeyError ? err.message : "cannot load the signing key"}\n`);
+    return 1;
+  }
+  if (signer === undefined) throw new UsageError("checkpoint needs --signing-key-env or --signing-key-file");
+
+  // Only checkpoint a log that fully verifies against this key.
+  const lines = await readAuditLogLines(file);
+  const result = verifyAuditLines(lines, { publicKeyPem: signer.publicKeyPem, requireSignatures: true });
+  if (!result.valid) {
+    io.stderr.write(`error: refusing to checkpoint: line ${result.failedLine}: ${result.reason}\n`);
+    return 1;
+  }
+  const lastLine = lines.at(-1);
+  const last = lastLine !== undefined ? checkEntryLine(lastLine) : undefined;
+  const checkpoint = createSignedCheckpoint(
+    {
+      seq: result.entryCount,
+      lastHash: result.lastHash,
+      policyHash: last?.ok === true ? last.entry.policyHash : "",
+      timestamp: new Date(),
+    },
+    signer,
+  );
+  const json = `${JSON.stringify(checkpoint, null, 2)}\n`;
+  if (values.out !== undefined) {
+    await writeFile(resolve(values.out), json, "utf8");
+    io.stdout.write(`Signed checkpoint at seq ${checkpoint.seq} written to ${resolve(values.out)}\n`);
+  } else {
+    io.stdout.write(json);
+  }
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// export-proof / verify-proof
+// ---------------------------------------------------------------------------
+
+async function exportProofCommand(args: readonly string[], io: CliIO): Promise<number> {
+  const { values } = parse(args, {
+    file: { type: "string" },
+    out: { type: "string" },
+    "public-key": { type: "string" },
+    checkpoint: { type: "string" },
+  });
+  const file = resolve(required(values.file, "--file"));
+  const out = resolve(required(values.out, "--out"));
+  const bundle = await exportProofBundle({
+    auditFilePath: file,
+    generatorVersion: VERSION,
+    ...(values["public-key"] !== undefined
+      ? { publicKeyPem: await readTextFile(resolve(values["public-key"]), "public key", 16 * 1024) }
+      : {}),
+    ...(values.checkpoint !== undefined ? { checkpoint: await readJsonFile(resolve(values.checkpoint), "checkpoint") } : {}),
+  });
+  await writeFile(out, serializeProofBundle(bundle), "utf8");
+  const s = bundle.verificationSummary;
+  io.stdout.write(
+    [
+      `Proof bundle written to ${out}`,
+      `  entries:    ${s.entryCount} (${s.firstTimestamp ?? "-"} .. ${s.lastTimestamp ?? "-"})`,
+      `  decisions:  allow ${s.decisionCounts.allow}, deny ${s.decisionCounts.deny}, require_approval ${s.decisionCounts.require_approval}`,
+      `  signatures: ${s.signatureStatus}${s.keyId !== null ? ` (key ${s.keyId})` : ""}`,
+      `  checkpoint: ${s.checkpointSeq !== null ? `seq ${s.checkpointSeq}` : "none"}`,
+      `  bundleHash: ${bundle.bundleHash}`,
+      "",
+    ].join("\n"),
+  );
+  return 0;
+}
+
+async function verifyProofCommand(args: readonly string[], io: CliIO): Promise<number> {
+  const { values } = parse(args, { bundle: { type: "string" }, "public-key": { type: "string" }, "key-id": { type: "string" } });
+  const path = resolve(required(values.bundle, "--bundle"));
+  const text = await readTextFile(path, "proof bundle", 256 * 1024 * 1024);
+  const result = verifyProofBundle(text, {
+    ...(values["public-key"] !== undefined
+      ? { trustedPublicKeyPem: await readTextFile(resolve(values["public-key"]), "public key", 16 * 1024) }
+      : {}),
+    ...(values["key-id"] !== undefined ? { trustedKeyId: values["key-id"] } : {}),
+  });
+  if (!result.valid) {
+    io.stdout.write(`INVALID: proof bundle failed verification\n  bundle: ${path}\n  reason: ${result.reason}\n`);
+    return 1;
+  }
+  const trust = {
+    pinned: "signatures verified against the trusted key",
+    self_asserted: "signatures verified against the key IN the bundle (pin it with --public-key or --key-id)",
+    unsigned: "unsigned log: hash chain only",
+  }[result.trust];
+  io.stdout.write(
+    [
+      "OK: proof bundle is valid",
+      `  bundle:  ${path}`,
+      `  entries: ${result.summary.entryCount}`,
+      `  trust:   ${result.trust} (${trust})`,
+      "",
+    ].join("\n"),
+  );
+  return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -399,6 +683,14 @@ export async function main(argv: readonly string[], io: CliIO = defaultIO()): Pr
         return await runCommand(args, io);
       case "verify-audit":
         return await verifyCommand(args, io);
+      case "keygen":
+        return await keygenCommand(args, io);
+      case "checkpoint":
+        return await checkpointCommand(args, io);
+      case "export-proof":
+        return await exportProofCommand(args, io);
+      case "verify-proof":
+        return await verifyProofCommand(args, io);
       case "approve":
         return await approveCommand(args, io);
       case "--version":

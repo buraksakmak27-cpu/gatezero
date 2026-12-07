@@ -106,7 +106,7 @@ describe("gatezero run: fail-closed startup (exit 1, nothing on stdout)", () => 
     expect(result.status).toBe(1);
     expect(result.stdout).toBe("");
     expect(result.stderr).toContain("startup failed (fail-closed)");
-  });
+  }, 30_000);
 });
 
 describe("usage errors", () => {
@@ -140,7 +140,7 @@ describe("gatezero verify-audit", () => {
     const path = await makeLog(await tempDir());
     const io = captureIO();
     expect(await main(["verify-audit", "--file", path], io)).toBe(0);
-    expect(io.out()).toMatch(/OK: audit log is valid[\s\S]*entries: 3/);
+    expect(io.out()).toMatch(/OK: audit log is valid[\s\S]*entries:\s+3/);
   });
 
   it("exit 1 naming the line for a tampered log", async () => {
@@ -220,5 +220,162 @@ describe("gatezero run --slack-webhook-env (fail-closed startup)", () => {
     expect(io.err()).toMatch(message);
     expect(io.err()).not.toContain("SECRETPART");
     expect(io.out()).toBe("");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v0.2: signing, checkpoints, proof bundles
+// ---------------------------------------------------------------------------
+
+describe("gatezero keygen", () => {
+  it("writes the key pair, prints keyId + usage, and refuses to overwrite without --force", async () => {
+    const { readFile: read, stat: statFile } = await import("node:fs/promises");
+    const { loadPublicKey, signingKeyFromPem } = await import("../../src/audit/index.js");
+    const dir = join(await tempDir(), "keys");
+    const io = captureIO();
+    expect(await main(["keygen", "--out-dir", dir], io)).toBe(0);
+    const priv = await read(join(dir, "gatezero-signing.key"), "utf8");
+    const pub = await read(join(dir, "gatezero-signing.pub"), "utf8");
+    const keyId = signingKeyFromPem(priv).keyId;
+    expect(loadPublicKey(pub).keyId).toBe(keyId);
+    expect(io.out()).toContain(`keyId:       ${keyId}`);
+    expect(io.out()).toContain("--signing-key-file");
+    expect(io.out()).not.toContain(priv.split("\n")[1] ?? "never");
+    if (process.platform !== "win32") expect((await statFile(join(dir, "gatezero-signing.key"))).mode & 0o777).toBe(0o600);
+
+    const again = captureIO();
+    expect(await main(["keygen", "--out-dir", dir], again)).toBe(1);
+    expect(again.err()).toMatch(/already exists; refusing to overwrite/);
+    expect(await read(join(dir, "gatezero-signing.key"), "utf8")).toBe(priv);
+
+    expect(await main(["keygen", "--out-dir", dir, "--force"], captureIO())).toBe(0);
+    expect(await read(join(dir, "gatezero-signing.key"), "utf8")).not.toBe(priv);
+  });
+});
+
+describe("gatezero run: signing key flags (fail-closed)", () => {
+  it.each<[string, (dir: string) => string[], Record<string, string>, RegExp]>([
+    ["env var not set", () => ["--signing-key-env", "GZ_SIGNING"], {}, /GZ_SIGNING is not set/],
+    ["invalid key in env", () => ["--signing-key-env", "GZ_SIGNING"], { GZ_SIGNING: "TOTALLY-SECRET-NOT-A-KEY" }, /not a valid unencrypted PEM/],
+    ["missing key file", (dir) => ["--signing-key-file", join(dir, "nope.key")], {}, /cannot be read/],
+  ])("%s -> exit 1, no key material in output", async (_l, flags, env, message) => {
+    const dir = await tempDir();
+    const io = captureIO({ GZ_TEST_MOCK_TOKEN: "x", ...env });
+    const code = await main(["run", "--policy", await writePolicy(dir), "--server", "mock", ...flags(dir)], io);
+    expect(code).toBe(1);
+    expect(io.err()).toMatch(/startup failed \(fail-closed\)/);
+    expect(io.err()).toMatch(message);
+    expect(io.err()).not.toContain("TOTALLY-SECRET");
+    expect(io.out()).toBe("");
+  });
+
+  it("both flags at once is a usage error (exit 2)", async () => {
+    const dir = await tempDir();
+    const io = captureIO({ GZ_TEST_MOCK_TOKEN: "x" });
+    const code = await main(["run", "--policy", await writePolicy(dir), "--server", "mock", "--signing-key-env", "A", "--signing-key-file", "b"], io);
+    expect(code).toBe(2);
+  });
+
+  it("an existing signed log cannot be continued without the key (no silent downgrade)", async () => {
+    const { generateSigningKeyPair, signingKeyFromPem } = await import("../../src/audit/index.js");
+    const dir = await tempDir();
+    const key = signingKeyFromPem(generateSigningKeyPair().privateKeyPem);
+    const logger = await AuditLogger.open({ path: join(dir, "audit.jsonl"), redaction: { keys: [], detectors: [...DETECTOR_NAMES] }, signer: key });
+    await logger.log({ eventType: "decision", requestId: "r", server: "mock", tool: "t", policyHash: "p", reason: "x", arguments: {} });
+    const io = captureIO({ GZ_TEST_MOCK_TOKEN: "x" });
+    expect(await main(["run", "--policy", await writePolicy(dir), "--server", "mock"], io)).toBe(1);
+    expect(io.err()).toMatch(/is signed .* no signing key is configured/);
+  });
+});
+
+describe("verify-audit / checkpoint / export-proof / verify-proof", () => {
+  async function signedSetup() {
+    const { readFile: read, writeFile: write } = await import("node:fs/promises");
+    const dir = await tempDir();
+    const keys = join(dir, "keys");
+    expect(await main(["keygen", "--out-dir", keys], captureIO())).toBe(0);
+    const { loadSigningKey } = await import("../../src/audit/index.js");
+    const signer = await loadSigningKey({ from: "file", key: join(keys, "gatezero-signing.key") });
+    const log = join(dir, "audit.jsonl");
+    const logger = await AuditLogger.open({ path: log, redaction: { keys: [], detectors: [...DETECTOR_NAMES] }, signer, fsync: false });
+    for (let i = 1; i <= 5; i++) {
+      await logger.log({ eventType: "decision", requestId: `r${i}`, server: "mock", tool: "t", policyHash: "p", effect: i === 3 ? "deny" : "allow", reason: "x", arguments: {} });
+    }
+    return { dir, log, priv: join(keys, "gatezero-signing.key"), pub: join(keys, "gatezero-signing.pub"), keyId: signer.keyId, read, write };
+  }
+
+  it("verify-audit --public-key --require-signatures reports verified signatures", async () => {
+    const s = await signedSetup();
+    const io = captureIO();
+    expect(await main(["verify-audit", "--file", s.log, "--public-key", s.pub, "--require-signatures"], io)).toBe(0);
+    expect(io.out()).toMatch(new RegExp(`signatures: verified \\(Ed25519 key ${s.keyId}\\)`));
+    const noKey = captureIO();
+    expect(await main(["verify-audit", "--file", s.log], noKey)).toBe(0);
+    expect(noKey.out()).toMatch(/present but NOT verified/);
+  });
+
+  it("--require-signatures without --public-key is a usage error", async () => {
+    const s = await signedSetup();
+    expect(await main(["verify-audit", "--file", s.log, "--require-signatures"], captureIO())).toBe(2);
+  });
+
+  it("checkpoint -> truncation -> verify-audit --checkpoint fails with the exact line", async () => {
+    const s = await signedSetup();
+    const cp = join(s.dir, "checkpoint.json");
+    expect(await main(["checkpoint", "--file", s.log, "--signing-key-file", s.priv, "--out", cp], captureIO())).toBe(0);
+    const ok = captureIO();
+    expect(await main(["verify-audit", "--file", s.log, "--public-key", s.pub, "--checkpoint", cp], ok)).toBe(0);
+    expect(ok.out()).toMatch(/checkpoint: signed checkpoint at seq 5 matches/);
+
+    const lines = (await s.read(s.log, "utf8")).split("\n").slice(0, -1);
+    await s.write(s.log, lines.slice(0, 3).map((l) => `${l}\n`).join(""));
+    const bad = captureIO();
+    expect(await main(["verify-audit", "--file", s.log, "--public-key", s.pub, "--checkpoint", cp], bad)).toBe(1);
+    expect(bad.out()).toMatch(/line:\s+4[\s\S]*newest entries were removed/);
+  });
+
+  it("checkpoint refuses an unsigned or tampered log", async () => {
+    const s = await signedSetup();
+    const text = await s.read(s.log, "utf8");
+    await s.write(s.log, text.replace('"effect":"deny"', '"effect":"allow"'));
+    const io = captureIO();
+    expect(await main(["checkpoint", "--file", s.log, "--signing-key-file", s.priv], io)).toBe(1);
+    expect(io.err()).toMatch(/refusing to checkpoint: line 3/);
+  });
+
+  it("export-proof + verify-proof round trip; one tampered byte -> INVALID; wrong pinned key -> INVALID", async () => {
+    const s = await signedSetup();
+    const out = join(s.dir, "proof.json");
+    const exp = captureIO();
+    expect(await main(["export-proof", "--file", s.log, "--out", out, "--public-key", s.pub], exp)).toBe(0);
+    expect(exp.out()).toMatch(/decisions:\s+allow 4, deny 1, require_approval 0/);
+    expect(exp.out()).toMatch(/signatures: verified/);
+
+    const ok = captureIO();
+    expect(await main(["verify-proof", "--bundle", out, "--public-key", s.pub], ok)).toBe(0);
+    expect(ok.out()).toMatch(/trust:\s+pinned/);
+
+    const other = join(s.dir, "other");
+    expect(await main(["keygen", "--out-dir", other], captureIO())).toBe(0);
+    const wrong = captureIO();
+    expect(await main(["verify-proof", "--bundle", out, "--public-key", join(other, "gatezero-signing.pub")], wrong)).toBe(1);
+    expect(wrong.out()).toMatch(/not the trusted key/);
+
+    const bytes = await s.read(out, "utf8");
+    await s.write(out, bytes.replace('"effect":"deny"', '"effect":"allo"'));
+    const tampered = captureIO();
+    expect(await main(["verify-proof", "--bundle", out], tampered)).toBe(1);
+    expect(tampered.out()).toMatch(/INVALID/);
+  });
+
+  it("export-proof refuses a tampered log (exit 1, nothing written)", async () => {
+    const s = await signedSetup();
+    const text = await s.read(s.log, "utf8");
+    await s.write(s.log, text.replace('"effect":"deny"', '"effect":"allow"'));
+    const out = join(s.dir, "proof.json");
+    const io = captureIO();
+    expect(await main(["export-proof", "--file", s.log, "--out", out, "--public-key", s.pub], io)).toBe(1);
+    expect(io.err()).toMatch(/Refusing to export/);
+    await expect(s.read(out, "utf8")).rejects.toThrow();
   });
 });

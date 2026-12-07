@@ -39,7 +39,7 @@ describe("AuditLogger + verifyAuditLog", () => {
     expect(logger.seq).toBe(5);
     expect(logger.lastHash).toBe(written[4]?.entryHash);
 
-    expect(await verifyAuditLog(path)).toEqual({ valid: true, entryCount: 5, lastHash: written[4]?.entryHash });
+    expect(await verifyAuditLog(path)).toMatchObject({ valid: true, entryCount: 5, lastHash: written[4]?.entryHash });
   });
 
   it("writes each entry as one canonical JSON line", async () => {
@@ -194,7 +194,7 @@ describe("concurrency", () => {
     const entries = await readEntries(path);
     expect(entries.map((e) => e.seq)).toEqual(Array.from({ length: 50 }, (_, i) => i + 1));
     expect(new Set(entries.map((e) => e.prevHash)).size).toBe(50);
-    expect(await verifyAuditLog(path)).toEqual({ valid: true, entryCount: 50, lastHash: logger.lastHash });
+    expect(await verifyAuditLog(path)).toMatchObject({ valid: true, entryCount: 50, lastHash: logger.lastHash });
   });
 
   it("a rejected event in the middle of a burst does not break the chain", async () => {

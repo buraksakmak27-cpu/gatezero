@@ -14,6 +14,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { generateSigningKeyPair, verifyAuditLog } from "../../src/audit/index.js";
+import { ActionReceiptSchema, verifyActionReceipt } from "../../src/receipts/index.js";
 import { parsePolicy } from "../../src/policy/index.js";
 import { startMockHttpMcpServer, type MockHttpMcpServer } from "../fixtures/mock-http-mcp-server.js";
 import { APPROVAL_TOKEN, CLI_PATH, REPO_ROOT } from "./harness.js";
@@ -173,6 +174,7 @@ describe("e2e: gatezero serve (Streamable HTTP) -> remote Streamable HTTP server
   });
 
   it("4. require_approval -> approved via the approval API -> executes exactly once; signed audit log verifies", async () => {
+    let receiptLink: { seq: number; entryHash: string } | undefined;
     const client = await connect();
     try {
       const pending = client.callTool({ name: "create_issue", arguments: { title: "Fix login bug" } }, undefined, { timeout: 60_000 });
@@ -200,6 +202,13 @@ describe("e2e: gatezero serve (Streamable HTTP) -> remote Streamable HTTP server
       expect(text(result)).toContain("created issue: Fix login bug");
       expect(mock.calls.filter((c) => c.tool === "create_issue")).toHaveLength(1);
 
+      // A signed action receipt travels with the result over Streamable HTTP and verifies offline.
+      const receipt = ActionReceiptSchema.parse((result._meta as { gatezero?: { receipt?: unknown } }).gatezero?.receipt);
+      expect(receipt).toMatchObject({ server: "remote", tool: "create_issue", effect: "require_approval", approval: { approvalId, approverId: "alice" } });
+      expect(verifyActionReceipt(receipt, { publicKeyPem: gz.publicKeyPem, expectedArgs: { title: "Fix login bug" }, expectedResult: result }).ok).toBe(true);
+      expect(JSON.stringify(receipt)).not.toContain(DOWNSTREAM_SECRET);
+      receiptLink = { seq: receipt.auditSeq, entryHash: receipt.auditEntryHash };
+
       // A second decide on the consumed approval is refused (single use).
       const again = await fetch(`${gz.approvalUrl}/approvals/${approvalId ?? ""}/decide`, {
         method: "POST",
@@ -216,6 +225,9 @@ describe("e2e: gatezero serve (Streamable HTTP) -> remote Streamable HTTP server
     expect(verified).toMatchObject({ valid: true, signatureStatus: "verified" });
     const { readFile } = await import("node:fs/promises");
     const log = await readFile(gz.auditPath, "utf8");
+    // The receipt points at the real execution_result entry of the signed chain.
+    const linked = log.split("\n").filter(Boolean).map((l) => JSON.parse(l) as { seq: number; entryHash: string; eventType: string });
+    expect(linked.find((e) => e.seq === receiptLink?.seq)).toMatchObject({ entryHash: receiptLink?.entryHash, eventType: "execution_result" });
     expect(log).not.toContain(DOWNSTREAM_SECRET);
     expect(log).not.toContain(CLIENT_TOKEN);
     expect(log).toMatch(/"eventType":"approval_granted".*Approved by alice/);

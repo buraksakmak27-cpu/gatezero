@@ -36,7 +36,8 @@ import type { AuditEvent } from "../audit/entry.js";
 import { createRedactor, type RedactionConfig } from "../audit/redactor.js";
 import type { ApprovalStore } from "../approval/store.js";
 import type { ResolvedSecrets } from "../config/secrets.js";
-import type { PublicVerificationKey } from "../audit/signing.js";
+import type { PublicVerificationKey, SigningKey } from "../audit/signing.js";
+import { issueActionReceipt, receiptHash, resultForReceipt, type ActionReceipt } from "../receipts/receipt.js";
 import { verifyDelegationChain } from "../delegation/verifier.js";
 import { CircuitBreaker, type BreakerEvent } from "../limits/breaker.js";
 import { evaluatePolicy, type PolicyDecision } from "../policy/evaluator.js";
@@ -47,7 +48,26 @@ import { VERSION } from "../version.js";
 
 /** The subset of AuditLogger the gateway needs (eases testing). */
 export interface AuditSink {
+  /** Resolves with the written entry (its `seq` / `entryHash` link action receipts to the chain). */
   log(event: AuditEvent): Promise<unknown>;
+  /** Ed25519 key of a signed audit log; used for action receipts unless `receiptSigner` is given. */
+  readonly signer?: SigningKey | undefined;
+}
+
+/** Position of a written audit entry in the hash chain. */
+interface AuditLink {
+  readonly seq: number;
+  readonly entryHash: string;
+}
+
+type AuditFn = (eventType: AuditEvent["eventType"], reason: string) => Promise<AuditLink | undefined>;
+
+/** Everything a receipt needs besides the call itself. */
+interface ReceiptContext {
+  readonly requestId: string;
+  readonly decision: Extract<PolicyDecision, { effect: "allow" | "require_approval" }>;
+  readonly approval?: ActionReceipt["approval"];
+  readonly delegation?: DelegationSummary | undefined;
 }
 
 export interface GatewayOptions {
@@ -79,6 +99,11 @@ export interface GatewayOptions {
    * approval server's kill-switch endpoints.
    */
   readonly breaker?: CircuitBreaker;
+  /**
+   * Key for signed action receipts. Defaults to the audit log's signer; with
+   * neither, no receipts are issued (unchanged v0.1 behavior).
+   */
+  readonly receiptSigner?: SigningKey;
 }
 
 export interface DelegationOptions {
@@ -134,11 +159,13 @@ export class Gateway {
   readonly #log: (message: string) => void;
 
   readonly #breaker: CircuitBreaker;
+  readonly #receiptSigner: SigningKey | undefined;
 
   constructor(options: GatewayOptions) {
     this.#o = options;
     this.#breaker = options.breaker ?? new CircuitBreaker(options.loaded.policy.limits ?? {});
     this.#breaker.subscribe((event) => this.#onBreakerEvent(event));
+    this.#receiptSigner = options.receiptSigner ?? options.audit.signer;
     this.#redact = createRedactor(options.redaction);
     this.#scrub = createResponseScrubber(options.secrets, options.redaction.detectors);
     this.#now = options.now ?? (() => new Date());
@@ -225,7 +252,7 @@ export class Gateway {
         },
       );
       this.#breaker.recordDecision(decision.effect, tool);
-      const audit = (eventType: AuditEvent["eventType"], reason: string): Promise<void> =>
+      const audit: AuditFn = (eventType, reason) =>
         this.#audit({
           ...auditBase,
           eventType,
@@ -239,7 +266,7 @@ export class Gateway {
 
       // Audit BEFORE acting. No audit, no action.
       await audit("decision", decision.reason);
-      return await this.#enforce(decision, tool, args, redactedArgs, audit, effectiveCtx, requestId);
+      return await this.#enforce(decision, tool, args, redactedArgs, audit, effectiveCtx, requestId, summary);
     } catch (err: unknown) {
       if (err instanceof AuditUnavailable) {
         this.#log(`audit write failed for request ${requestId}; call denied (fail-closed)`);
@@ -267,9 +294,10 @@ export class Gateway {
     tool: string,
     args: Record<string, unknown>,
     redactedArgs: unknown,
-    audit: (eventType: AuditEvent["eventType"], reason: string) => Promise<void>,
+    audit: AuditFn,
     ctx: CallContext,
     requestId: string,
+    delegation: DelegationSummary | undefined,
   ): Promise<CallToolResult> {
     switch (decision.effect) {
       case "deny": {
@@ -278,7 +306,7 @@ export class Gateway {
       }
 
       case "allow":
-        return this.#forward(tool, args, audit, ctx);
+        return this.#forward(tool, args, audit, ctx, { requestId, decision, delegation });
 
       case "require_approval": {
         const ttlSeconds = decision.approvalConfig.ttl_seconds;
@@ -339,7 +367,18 @@ export class Gateway {
               }
             }
             await audit("approval_granted", `Approved by ${approver} (approvalId=${approvalId})`);
-            return this.#forward(tool, args, audit, ctx);
+            const decidedAt = consumed.approval.decision?.decidedAt;
+            return this.#forward(tool, args, audit, ctx, {
+              requestId,
+              decision,
+              delegation,
+              approval: {
+                approvalId,
+                approverId: approver,
+                approvedAt: new Date(decidedAt ?? this.#now().getTime()).toISOString(),
+                argsHash: consumed.approval.argsHash,
+              },
+            });
           }
           default: {
             const unreachable: never = outcome;
@@ -355,13 +394,8 @@ export class Gateway {
     }
   }
 
-  /** Call downstream, scrub the outcome, audit it, then return it. */
-  async #forward(
-    tool: string,
-    args: Record<string, unknown>,
-    audit: (eventType: AuditEvent["eventType"], reason: string) => Promise<void>,
-    ctx: CallContext,
-  ): Promise<CallToolResult> {
+  /** Call downstream, scrub the outcome, audit it, attach a signed receipt (if configured), then return it. */
+  async #forward(tool: string, args: Record<string, unknown>, audit: AuditFn, ctx: CallContext, receiptCtx: ReceiptContext): Promise<CallToolResult> {
     let result: CallToolResult;
     let auditReason: string;
     try {
@@ -369,7 +403,8 @@ export class Gateway {
         signal: ctx.signal,
         timeoutMs: this.#o.downstreamTimeoutMs ?? 60_000,
       });
-      result = this.#scrub(raw) as CallToolResult;
+      // A downstream server must never be able to supply (forge) GateZero metadata.
+      result = withoutGatezeroMeta(this.#scrub(raw) as CallToolResult);
       auditReason = result.isError === true ? "Downstream returned an error result" : "Downstream call completed";
     } catch (err: unknown) {
       const message = this.#scrub.text(errorMessage(err)).slice(0, 1000);
@@ -377,8 +412,55 @@ export class Gateway {
       auditReason = `Downstream call failed: ${message.slice(0, 500)}`;
     }
     // If the outcome cannot be audited, the agent does not receive it.
-    await audit("execution_result", auditReason);
-    return result;
+    const link = await audit("execution_result", auditReason);
+    return this.#attachReceipt(result, tool, args, link, receiptCtx);
+  }
+
+  /**
+   * Sign a receipt for an executed call and attach it under
+   * `_meta.gatezero.receipt`. Contains only hashes (no arguments, results or
+   * credentials). Without a signer, the result is returned unchanged.
+   */
+  #attachReceipt(result: CallToolResult, tool: string, args: Record<string, unknown>, link: AuditLink | undefined, ctx: ReceiptContext): CallToolResult {
+    const signer = this.#receiptSigner;
+    if (signer === undefined) return result;
+    try {
+      if (link === undefined) throw new Error("audit sink did not return the entry's seq / entryHash");
+      const receipt = issueActionReceipt(
+        {
+          receiptId: randomUUID(),
+          requestId: ctx.requestId,
+          issuedAt: this.#now().toISOString(),
+          server: this.#o.serverId,
+          tool,
+          argsHash: receiptHash(args),
+          resultHash: receiptHash(resultForReceipt(result)),
+          isError: result.isError === true,
+          policyHash: ctx.decision.policyHash,
+          matchedRuleId: ctx.decision.matchedRuleId,
+          effect: ctx.decision.effect,
+          ...(ctx.approval !== undefined ? { approval: ctx.approval } : {}),
+          ...(ctx.delegation !== undefined
+            ? {
+                delegation: {
+                  rootPrincipal: ctx.delegation.rootPrincipal,
+                  subject: ctx.delegation.chainPath[ctx.delegation.chainPath.length - 1] ?? ctx.delegation.rootPrincipal,
+                  depth: ctx.delegation.depth,
+                  chainPath: [...ctx.delegation.chainPath],
+                },
+              }
+            : {}),
+          auditSeq: link.seq,
+          auditEntryHash: link.entryHash,
+        },
+        signer,
+      );
+      return { ...result, _meta: { ...(result._meta ?? {}), gatezero: { receipt } } };
+    } catch (err: unknown) {
+      // The call already ran and is audited; return its result without a receipt rather than hiding it.
+      this.#log(`could not issue an action receipt for request ${ctx.requestId}: ${this.#scrub.text(errorMessage(err)).slice(0, 300)}`);
+      return result;
+    }
   }
 
   /** The breaker used by this gateway (shared with the kill-switch API). */
@@ -469,13 +551,26 @@ export class Gateway {
     };
   }
 
-  async #audit(event: AuditEvent): Promise<void> {
+  async #audit(event: AuditEvent): Promise<AuditLink | undefined> {
+    let written: unknown;
     try {
-      await this.#o.audit.log(event);
+      written = await this.#o.audit.log(event);
     } catch (err: unknown) {
       throw new AuditUnavailable(errorMessage(err));
     }
+    if (typeof written !== "object" || written === null) return undefined;
+    const { seq, entryHash } = written as { seq?: unknown; entryHash?: unknown };
+    return typeof seq === "number" && typeof entryHash === "string" ? { seq, entryHash } : undefined;
   }
+}
+
+/** Remove any `_meta.gatezero` a downstream server put in its result (only GateZero may set it). */
+function withoutGatezeroMeta(result: CallToolResult): CallToolResult {
+  const meta = result._meta;
+  if (meta === undefined || !Object.hasOwn(meta, "gatezero")) return result;
+  const { gatezero: _dropped, ...rest } = meta;
+  const { _meta: _old, ...body } = result;
+  return Object.keys(rest).length > 0 ? { ...body, _meta: rest } : body;
 }
 
 /**

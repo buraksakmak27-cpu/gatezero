@@ -557,3 +557,95 @@ describe("gatezero serve: fail-closed startup", () => {
     expect(io.err()).toMatch(/startup failed \(fail-closed\).*loopback/s);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Step 13: gatezero verify-receipt
+// ---------------------------------------------------------------------------
+
+describe("gatezero verify-receipt", () => {
+  async function fixture() {
+    const { generateSigningKeyPair, signingKeyFromPem } = await import("../../src/audit/index.js");
+    const { issueActionReceipt, receiptHash } = await import("../../src/receipts/index.js");
+    const keys = generateSigningKeyPair();
+    const other = generateSigningKeyPair();
+    const args = { owner: "my-org", title: "Fix bug" };
+    const result = { content: [{ type: "text", text: "created" }] };
+    const argsHash = receiptHash(args);
+    const receipt = issueActionReceipt(
+      {
+        receiptId: "0b5f9d7e-2c4a-4b8e-9f1d-3a6c8e2b7d40",
+        requestId: "6e1c2a9b-7d3f-4e5a-8b0c-1f2d3e4a5b6c",
+        issuedAt: "2026-12-08T10:00:00.000Z",
+        server: "github",
+        tool: "create_issue",
+        argsHash,
+        resultHash: receiptHash(result),
+        isError: false,
+        policyHash: "a".repeat(64),
+        matchedRuleId: "approve-writes",
+        effect: "require_approval",
+        approval: { approvalId: "b".repeat(32), approverId: "alice", approvedAt: "2026-12-08T09:59:00.000Z", argsHash },
+        delegation: { rootPrincipal: "user:alice", subject: "coder", depth: 0, chainPath: ["user:alice", "coder"] },
+        auditSeq: 9,
+        auditEntryHash: "c".repeat(64),
+      },
+      signingKeyFromPem(keys.privateKeyPem),
+    );
+    const dir = await mkdtemp(join(tmpdir(), "gatezero-receipt-"));
+    dirs.push(dir);
+    const write = async (name: string, content: string) => {
+      const path = join(dir, name);
+      await writeFile(path, content);
+      return path;
+    };
+    return {
+      args,
+      receiptPath: await write("receipt.json", JSON.stringify(receipt, null, 2)),
+      resultPath: await write("result.json", JSON.stringify({ ...result, _meta: { gatezero: { receipt } } })),
+      tamperedPath: await write("tampered.json", JSON.stringify({ ...receipt, approval: { ...receipt.approval, approverId: "mallory" } })),
+      pub: await write("pub.pem", keys.publicKeyPem),
+      otherPub: await write("other.pem", other.publicKeyPem),
+    };
+  }
+
+  it("valid receipt -> exit 0 with a verification report", async () => {
+    const f = await fixture();
+    const io = captureIO();
+    expect(await main(["verify-receipt", "--file", f.receiptPath, "--public-key", f.pub, "--args-json", JSON.stringify(f.args)], io)).toBe(0);
+    const out = io.out();
+    expect(out).toMatch(/^OK: action receipt is valid/);
+    expect(out).toMatch(/call:\s+github\/create_issue/);
+    expect(out).toMatch(/policy:\s+a{64} \(rule approve-writes, effect require_approval\)/);
+    expect(out).toMatch(/approval:\s+alice at 2026-12-08T09:59:00.000Z/);
+    expect(out).toMatch(/delegation: user:alice -> coder/);
+    expect(out).toMatch(/audit link: seq 9, entryHash c{64}/);
+    expect(out).toMatch(/arguments:\s+MATCH/);
+    expect(out).toMatch(/signature:\s+verified \(Ed25519 key [0-9a-f]{16}\)/);
+  });
+
+  it("accepts a whole tool result (receipt in _meta.gatezero) and checks the result too", async () => {
+    const f = await fixture();
+    const io = captureIO();
+    expect(await main(["verify-receipt", "--file", f.resultPath, "--public-key", f.pub], io)).toBe(0);
+    expect(io.out()).toMatch(/result:\s+MATCH/);
+  });
+
+  it("tampered receipt, wrong key or mismatching --args-json -> exit 1", async () => {
+    const f = await fixture();
+    const tampered = captureIO();
+    expect(await main(["verify-receipt", "--file", f.tamperedPath, "--public-key", f.pub], tampered)).toBe(1);
+    expect(tampered.out()).toMatch(/INVALID[\s\S]*BAD_SIGNATURE/);
+    const wrongKey = captureIO();
+    expect(await main(["verify-receipt", "--file", f.receiptPath, "--public-key", f.otherPub], wrongKey)).toBe(1);
+    expect(wrongKey.out()).toMatch(/KEY_MISMATCH/);
+    const wrongArgs = captureIO();
+    expect(await main(["verify-receipt", "--file", f.receiptPath, "--public-key", f.pub, "--args-json", JSON.stringify({ ...f.args, title: "Fix bug!" })], wrongArgs)).toBe(1);
+    expect(wrongArgs.out()).toMatch(/ARGS_MISMATCH/);
+  });
+
+  it("usage errors -> exit 2", async () => {
+    const f = await fixture();
+    expect(await main(["verify-receipt", "--file", f.receiptPath], captureIO())).toBe(2);
+    expect(await main(["verify-receipt", "--file", f.receiptPath, "--public-key", f.pub, "--args-json", "{nope"], captureIO())).toBe(2);
+  });
+});

@@ -31,6 +31,7 @@ GateZero ── circuit breaker / kill-switch ── delegation chain ── pol
 |---|---|
 | Deterministic policy engine + starter policies (GitHub, filesystem, Postgres) | `gatezero run`, `gatezero serve` |
 | Ed25519-signed audit logs, signed checkpoints, offline proof bundles | `keygen`, `checkpoint`, `verify-audit`, `export-proof`, `verify-proof` |
+| Portable, signed action receipts for every executed call | `verify-receipt` |
 | Multi-agent delegation chains with strict scope narrowing | `token mint`, `token delegate`, `token verify` |
 | Blast-radius circuit breaker, rate limits, global kill-switch | `kill-switch status / trip / reset` |
 | Draft policy generator from observed tool names | `learn` |
@@ -230,6 +231,47 @@ node dist/cli.js verify-proof --bundle proof.json --public-key ./keys/gatezero-s
 - **Checkpoints:** a signed checkpoint (`seq`, last hash, policy hash) stored outside the gateway host also detects truncation.
 - **Proof bundles:** `export-proof` refuses to export a log that does not verify. The resulting bundle can be checked offline by an auditor who only has the public key.
 
+## Portable Action Receipts
+
+With a signing key configured (`--signing-key-file` / `--signing-key-env`), every call that GateZero actually executes returns a signed **Action Receipt** in `_meta.gatezero.receipt`. This covers calls allowed by policy and calls approved by a human. A third party can check the receipt offline, with only the gateway's public key, without trusting the agent or contacting GateZero. That third party might be the API being called, an auditor, a customer or an insurer.
+
+```jsonc
+{
+  "receiptVersion": "1.0", "receiptId": "…", "requestId": "…", "issuedAt": "2026-12-08T10:00:00.000Z",
+  "server": "github", "tool": "create_issue",
+  "argsHash": "sha256(canonical JSON of the exact arguments executed)",
+  "resultHash": "sha256(canonical JSON of the scrubbed result, minus _meta.gatezero)",
+  "isError": false,
+  "policyHash": "…", "matchedRuleId": "approve-writes", "effect": "require_approval",
+  "approval":   { "approvalId": "…", "approverId": "alice", "approvedAt": "…", "argsHash": "(same as above)" },
+  "delegation": { "rootPrincipal": "user:alice", "subject": "coder-agent", "depth": 1, "chainPath": ["user:alice", "planner-agent", "coder-agent"] },
+  "auditSeq": 42, "auditEntryHash": "(the execution_result entry in the signed audit log)",
+  "keyId": "…", "signature": "Ed25519 over \"gatezero-receipt-v1\n\" + canonical JSON"
+}
+```
+
+A receipt proves:
+- **what ran:** the exact arguments and result, as hashes only;
+- **under which policy:** the policy hash and the rule that matched;
+- **who approved it,** if a human did;
+- **who initiated it,** if a delegation chain was presented;
+- **where it sits in the audit log:** the `seq` and `entryHash` of the `execution_result` entry.
+
+It contains **only hashes**, never raw arguments, results or credentials. A counterparty that knows the arguments it received can check them:
+
+```bash
+node dist/cli.js verify-receipt --file receipt.json --public-key ./keys/gatezero-signing.pub --args-json '{"owner":"my-org","title":"Fix bug"}'
+# exit 0 = valid; exit 1 = tampered, wrong key, or the arguments do not match
+```
+
+`--file` accepts a bare receipt, or the whole tool result. With a whole result, the result is checked against `resultHash` as well. In code, `verifyActionReceipt(receipt, { publicKeyPem, expectedArgs?, expectedResult? })` never throws and compares hashes in constant time.
+
+**Guarantees and limits:**
+- **Domain-separated signatures:** audit-entry, checkpoint and delegation signatures can't pass as receipt signatures.
+- **No forging:** a downstream server can't inject its own `_meta.gatezero`; GateZero strips it.
+- **Who gets one:** denied calls get no receipt; without a signing key nothing changes.
+- **Not single-use:** a receipt is a statement that a call happened, not something you redeem. Counterparties that care about replay should track `receiptId`.
+
 ## Delegation chains (multi-agent)
 
 A human or orchestrator mints a root grant for an agent; that agent can delegate a **narrower** grant to a sub-agent, and so on (max depth 5). Each hop:
@@ -285,7 +327,7 @@ Only tool **names** are recorded, never argument values. `--passthrough` forward
 
 ## Security guarantees
 
-All guarantees are enforced in code and covered by the test suite (765 Vitest tests). It includes end-to-end tests that spawn the real CLI against real MCP servers over stdio and Streamable HTTP.
+All guarantees are enforced in code and covered by the test suite (806 Vitest tests). It includes end-to-end tests that spawn the real CLI against real MCP servers over stdio and Streamable HTTP.
 
 | Guarantee | What it means | Where it's tested |
 |---|---|---|

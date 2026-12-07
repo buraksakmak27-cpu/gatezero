@@ -8,4 +8,5 @@ export * from "./proxy/index.js";
 export * from "./delegation/index.js";
 export * from "./limits/index.js";
 export * from "./learn/index.js";
+export * from "./receipts/index.js";
 export { main, VERSION, type CliIO } from "./cli.js";

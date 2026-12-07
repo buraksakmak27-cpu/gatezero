@@ -72,6 +72,7 @@ rejected, even if it makes a feature easier to build.
   - `src/delegation/` — Ed25519 delegation chains: token issuance, scope attenuation, chain verifier
   - `src/limits/`   — blast-radius circuit breaker, rate limits & global kill-switch
   - `src/learn/`    — `gatezero learn` policy generator (records tool names only, never argument values)
+  - `src/receipts/` — Ed25519-signed portable action receipts (hashes only, never raw arguments/results) & offline verifier
 - Unit tests with **Vitest** for every module; security-relevant behavior (fail-closed
   paths, hash-chain verification, approval mismatch/expiry, redaction) must have
   explicit tests in `tests/`.

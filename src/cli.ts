@@ -17,6 +17,7 @@
  *   gatezero export-proof --file <path> --out <path> [--public-key <path>]
  *                [--checkpoint <path>]
  *   gatezero verify-proof --bundle <path> [--public-key <path>] [--key-id <id>]
+ *   gatezero verify-receipt --file <receipt.json> --public-key <pub.pem> [--args-json <json>]
  *   gatezero token mint --signing-key <root.key> --principal <id> --subject <agent>
  *                --subject-key <agent.pub> --servers <a,b> --tools <x,y>
  *                (--ttl <seconds> | --expires-at <iso>) [--max-depth <n>] [--out <chain.json>]
@@ -73,6 +74,7 @@ import { connectDownstream, type DownstreamConnection } from "./proxy/downstream
 import { createGatewayServer, Gateway } from "./proxy/gateway.js";
 import { VERSION } from "./version.js";
 import { isLoopbackHost, startHttpGateway, type HttpGateway } from "./proxy/http-gateway.js";
+import { verifyActionReceipt } from "./receipts/receipt.js";
 
 export { VERSION };
 const DEFAULT_TOKEN_ENV = "GATEZERO_APPROVAL_TOKEN";
@@ -104,6 +106,7 @@ Usage:
   gatezero export-proof --file <path> --out <path> [--public-key <path>]
                [--checkpoint <path>]
   gatezero verify-proof --bundle <path> [--public-key <path>] [--key-id <id>]
+  gatezero verify-receipt --file <receipt.json> --public-key <pub.pem> [--args-json <json>]
   gatezero token mint --signing-key <root.key> --principal <id> --subject <agent>
                --subject-key <agent.pub> --servers <a,b> --tools <x,y>
                (--ttl <seconds> | --expires-at <iso>) [--max-depth <n>] [--out <chain.json>]
@@ -759,6 +762,69 @@ async function exportProofCommand(args: readonly string[], io: CliIO): Promise<n
   return 0;
 }
 
+// ---------------------------------------------------------------------------
+// verify-receipt
+// ---------------------------------------------------------------------------
+
+/**
+ * Accepts a bare receipt, or a whole CallToolResult carrying one in
+ * `_meta.gatezero.receipt` (then the result itself is checked against resultHash).
+ */
+function extractReceipt(value: unknown): { receipt: unknown; result?: unknown } {
+  if (typeof value === "object" && value !== null && Object.hasOwn(value, "_meta")) {
+    const meta = (value as { _meta?: unknown })._meta;
+    if (typeof meta === "object" && meta !== null && Object.hasOwn(meta, "gatezero")) {
+      const gz = (meta as { gatezero?: unknown }).gatezero;
+      if (typeof gz === "object" && gz !== null && Object.hasOwn(gz, "receipt")) {
+        return { receipt: (gz as { receipt?: unknown }).receipt, result: value };
+      }
+    }
+  }
+  return { receipt: value };
+}
+
+async function verifyReceiptCommand(args: readonly string[], io: CliIO): Promise<number> {
+  const { values } = parse(args, { file: { type: "string" }, "public-key": { type: "string" }, "args-json": { type: "string" } });
+  const path = resolve(required(values.file, "--file"));
+  const keyPath = resolve(required(values["public-key"], "--public-key"));
+  let expectedArgs: unknown;
+  if (values["args-json"] !== undefined) {
+    try {
+      expectedArgs = JSON.parse(values["args-json"]) as unknown;
+    } catch {
+      throw new UsageError("--args-json is not valid JSON");
+    }
+  }
+  const { receipt, result } = extractReceipt(await readJsonFile(path, "receipt"));
+  const verified = verifyActionReceipt(receipt, {
+    publicKeyPem: await readTextFile(keyPath, "public key", 16 * 1024),
+    ...(values["args-json"] !== undefined ? { expectedArgs } : {}),
+    ...(result !== undefined ? { expectedResult: result } : {}),
+  });
+  if (!verified.ok) {
+    io.stdout.write(`INVALID: action receipt failed verification\n  file:   ${path}\n  code:   ${verified.code}\n  reason: ${verified.reason}\n`);
+    return 1;
+  }
+  const r = verified.receipt;
+  const d = r.delegation;
+  io.stdout.write(
+    [
+      "OK: action receipt is valid",
+      `  receipt:    ${r.receiptId} (issued ${r.issuedAt})`,
+      `  call:       ${r.server}/${r.tool} (requestId ${r.requestId})${r.isError ? " [returned an error]" : ""}`,
+      `  policy:     ${r.policyHash} (rule ${r.matchedRuleId}, effect ${r.effect})`,
+      `  approval:   ${r.approval !== undefined ? `${r.approval.approverId} at ${r.approval.approvedAt} (approvalId ${r.approval.approvalId})` : "none (allowed by policy)"}`,
+      `  delegation: ${d !== undefined ? `${d.chainPath.join(" -> ")} (root ${d.rootPrincipal}, depth ${d.depth})` : "none"}`,
+      `  audit link: seq ${r.auditSeq}, entryHash ${r.auditEntryHash}`,
+      `  arguments:  ${values["args-json"] !== undefined ? "MATCH (--args-json hashes to argsHash)" : `argsHash ${r.argsHash} (pass --args-json to check)`}`,
+      `  result:     ${result !== undefined ? "MATCH (the result in the file hashes to resultHash)" : `resultHash ${r.resultHash}`}`,
+      `  signature:  verified (Ed25519 key ${r.keyId})`,
+      "",
+    ].join("\n"),
+  );
+  return 0;
+}
+
 async function verifyProofCommand(args: readonly string[], io: CliIO): Promise<number> {
   const { values } = parse(args, { bundle: { type: "string" }, "public-key": { type: "string" }, "key-id": { type: "string" } });
   const path = resolve(required(values.bundle, "--bundle"));
@@ -1204,6 +1270,8 @@ export async function main(argv: readonly string[], io: CliIO = defaultIO()): Pr
         return await checkpointCommand(args, io);
       case "export-proof":
         return await exportProofCommand(args, io);
+      case "verify-receipt":
+        return await verifyReceiptCommand(args, io);
       case "verify-proof":
         return await verifyProofCommand(args, io);
       case "approve":

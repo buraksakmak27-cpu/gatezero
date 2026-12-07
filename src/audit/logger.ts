@@ -208,6 +208,11 @@ export class AuditLogger {
     return task;
   }
 
+  /** The Ed25519 signing key (also used for action receipts), if configured. */
+  get signer(): SigningKey | undefined {
+    return this.#signer;
+  }
+
   /** keyId of the signing key, or null for an unsigned log. */
   get keyId(): string | null {
     return this.#signer?.keyId ?? null;

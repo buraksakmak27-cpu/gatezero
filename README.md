@@ -102,6 +102,16 @@ audit:
 
 The example uses the reference `@modelcontextprotocol/server-github`. Any stdio MCP server works the same way: point `command`/`args` at it and write rules for its tool names.
 
+**Starter policies** (every file in `policies/` is loaded and checked by the test suite):
+
+| File | Allows | Human approval | Denies |
+|---|---|---|---|
+| [`example-github.yaml`](policies/example-github.yaml) | `get_*` / `list_*` for one org | issues, PRs, merges, pushes | `delete_*` |
+| [`example-filesystem.yaml`](policies/example-filesystem.yaml) | reads inside one workspace path | writes/edits inside it, multi-file reads | `..` in paths, move/rename/delete, anything outside the workspace |
+| [`example-postgres.yaml`](policies/example-postgres.yaml) | single-statement `SELECT` via `query` | everything via `execute` | multi-statement calls, `DROP`, `TRUNCATE` |
+
+The filesystem and Postgres templates spell out their limits in comments. Policy conditions are string checks, not path normalization or a SQL parser, so pair them with the server's own directory restriction and a read-only database role.
+
 **2. Point your MCP client at GateZero instead of the server.** `claude_desktop_config.json` (Cursor's `mcp.json` has the same shape):
 
 ```json
@@ -136,7 +146,18 @@ node dist/cli.js approve decide <approvalId> --allow --approver alice --url http
 node dist/cli.js approve decide <approvalId> --deny  --approver alice --url http://127.0.0.1:4777 --comment "not today"
 ```
 
-Approvers see redacted arguments only. To get notified, add `--webhook-url https://…`: GateZero POSTs the redacted request, and if the webhook fails the request is denied.
+Approvers see redacted arguments only.
+
+**Get notified in Slack.** Create a Slack [Incoming Webhook](https://api.slack.com/messaging/webhooks), put its URL in an environment variable, and pass the *variable name*. The URL is never passed as an argument, so it doesn't show up in `ps`:
+
+```json
+"args": [ "...", "--slack-webhook-env", "GATEZERO_SLACK_WEBHOOK_URL" ],
+"env":  { "GATEZERO_SLACK_WEBHOOK_URL": "https://hooks.slack.com/services/…", "...": "..." }
+```
+
+Each approval request posts a Block Kit message with the server, tool, rule, reason, agent, expiry, the redacted arguments, and copy-paste `gatezero approve decide <id> --allow` / `--deny` commands. Agent-controlled text is escaped, so an injected argument can't trigger `@channel` or render a disguised link. For any other system, `--webhook-url https://…` POSTs the redacted request as JSON. With either notifier, a notification that can't be delivered (non-2xx, redirect, timeout) **denies** the request.
+
+**Long approvals.** While a call waits for a human, GateZero sends an MCP `notifications/progress` every 10 seconds ("Waiting for human approval (approvalId: …, expires in Ns)") if the client sent a `progressToken`. Clients that reset their request timeout on progress stay connected for the full approval TTL. Clients that don't send a token or ignore progress still time out after their own limit; the approval is then cancelled and the call never runs.
 
 **4. Verify the audit log at any time:**
 
@@ -147,7 +168,7 @@ node dist/cli.js verify-audit --file policies/logs/gatezero-audit.jsonl
 
 ## Security guarantees
 
-All guarantees are enforced in code and covered by the test suite (380 Vitest tests, including end-to-end tests that spawn the real CLI and a real MCP server over stdio).
+All guarantees are enforced in code and covered by the test suite (439 Vitest tests, including end-to-end tests that spawn the real CLI and a real MCP server over stdio).
 
 | Guarantee | What it means | Where it's tested |
 |---|---|---|
@@ -161,6 +182,8 @@ All guarantees are enforced in code and covered by the test suite (380 Vitest te
 
 **v0.1 (this release)**
 - One downstream MCP server per `gatezero run` process, stdio transport.
+- Approvals by CLI or HTTP API, with optional Slack / generic webhook notifications. Slack messages carry copy-paste commands, not interactive buttons.
+- MCP progress keepalive during approval waits (clients must send a `progressToken` and reset their timeout on progress).
 - Only `tools/list` and `tools/call` are proxied. Resources, prompts and other MCP features are not exposed.
 - Approvals are kept in memory: restarting GateZero drops pending approvals (they are effectively denied).
 - Anyone holding the approval token can approve, under any `approverId`. There is no per-approver identity yet.
@@ -170,8 +193,7 @@ All guarantees are enforced in code and covered by the test suite (380 Vitest te
 - GateZero enforces policy on tool calls. It does not detect prompt injection itself, and it does not sandbox the downstream server.
 
 **v0.2 (planned)**
-- **MCP progress notifications during approval waits.** Many clients time out a request after about 60 s, which is shorter than a typical approval TTL.
-- **Slack interactive approvals** (Approve/Deny buttons) on top of the existing webhook hook.
+- **Slack interactive approvals** (Approve/Deny buttons). This needs a Slack app with a signed request endpoint, which a local loopback server can't receive without a relay.
 - **Signed audit checkpoints** (HMAC/Ed25519) with external anchoring, so a full rewrite or truncation is detectable.
 - Per-approver tokens/identity, a persistent approval store, Streamable HTTP transport, and an npm package.
 

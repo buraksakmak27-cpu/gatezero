@@ -1,0 +1,103 @@
+# GateZero Core — starter policy for a filesystem MCP server (v0.1 schema)
+#
+# Goal: read anything inside one workspace, write only with human approval,
+# never move or delete.
+#
+# Tool names match the reference server `@modelcontextprotocol/server-filesystem`
+# (check `tools/list` of your server and adjust if it differs).
+#
+# Layers of defence:
+#   1. The server itself only serves the directory passed in `args` (and resolves
+#      symlinks). Keep that argument identical to WORKSPACE below.
+#   2. This policy: `starts_with` is a plain string check, it does NOT normalize
+#      paths, so `..` segments are denied explicitly by the first rule
+#      (deny always wins). Anything not matched below is denied by default.
+#
+# Replace /home/me/workspace with your absolute workspace path everywhere
+# (on Windows use e.g. "C:\\Users\\me\\workspace" and "C:\\Users\\me\\workspace\\").
+
+version: 1
+name: filesystem-workspace
+description: Read inside the workspace, approve writes, never move or delete.
+
+default: deny
+
+servers:
+  fs:
+    command: npx
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "/home/me/workspace"]
+
+rules:
+  # ---- Hard denies (always win) ----
+  - id: deny-path-traversal
+    effect: deny
+    server: fs
+    tools: ["*"]
+    conditions:
+      - { arg: path, glob: "*..*" }
+    reason: Paths containing '..' are never allowed (no traversal out of the workspace).
+
+  - id: deny-move-delete
+    effect: deny
+    server: fs
+    tools: [move_file, "delete_*", "remove_*", "*_delete", "rename_*"]
+    reason: Moving, renaming or deleting files is prohibited.
+
+  # ---- Human approval ----
+  - id: approve-writes
+    effect: require_approval
+    server: fs
+    tools: [write_file, edit_file, create_directory]
+    conditions:
+      - { arg: path, starts_with: "/home/me/workspace/" }
+    approval: { ttl_seconds: 300 }
+    reason: Writes inside the workspace require a human approval.
+
+  # read_multiple_files takes an array of paths, which conditions cannot
+  # inspect, so it goes to a human instead of being allowed blindly.
+  - id: approve-batch-reads
+    effect: require_approval
+    server: fs
+    tools: [read_multiple_files]
+    approval: { ttl_seconds: 300 }
+    reason: Multi-file reads cannot be path-checked by policy; a human confirms the paths.
+
+  # ---- Allowed reads ----
+  - id: allow-reads-in-workspace
+    effect: allow
+    server: fs
+    tools:
+      - read_file
+      - read_text_file
+      - read_media_file
+      - list_directory
+      - list_directory_with_sizes
+      - directory_tree
+      - search_files
+      - get_file_info
+    conditions:
+      # The trailing slash matters: it stops "/home/me/workspace-other/..." from matching.
+      - { arg: path, starts_with: "/home/me/workspace/" }
+    reason: Read-only access inside the workspace.
+
+  - id: allow-list-workspace-root
+    effect: allow
+    server: fs
+    tools: [list_directory, list_directory_with_sizes, directory_tree, search_files, get_file_info]
+    conditions:
+      - { arg: path, equals: "/home/me/workspace" }
+    reason: Listing the workspace root itself.
+
+  - id: allow-list-allowed-directories
+    effect: allow
+    server: fs
+    tools: [list_allowed_directories]
+    reason: Harmless introspection.
+
+audit:
+  sink: file
+  path: ./logs/gatezero-filesystem-audit.jsonl
+  hash_chain: true
+  redact:
+    keys: [token, authorization, password, secret, api_key]
+    detectors: [github_token, openai_key, anthropic_key, aws_access_key, jwt, private_key, email]

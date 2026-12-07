@@ -21,6 +21,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import { z } from "zod";
 import { APPROVAL_ID_PATTERN, type ApprovalStore, type ApprovalView } from "./store.js";
+import { assertSafeWebhookUrl, postJsonWebhook } from "./webhook.js";
 
 export const MIN_TOKEN_LENGTH = 32;
 const MAX_BODY_BYTES = 16 * 1024;
@@ -115,8 +116,8 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   }
 }
 
-/** JSON shape returned to approvers. */
-function present(view: ApprovalView): Record<string, unknown> {
+/** JSON shape shown to approvers (API responses and webhooks): redacted, no argsHash. */
+export function presentApproval(view: ApprovalView): Record<string, unknown> {
   return {
     approvalId: view.approvalId,
     server: view.server,
@@ -157,7 +158,7 @@ export async function startApprovalServer(options: ApprovalServerOptions): Promi
 
     if (path === "/approvals/pending") {
       if (req.method !== "GET") throw new HttpError(405, "Method not allowed");
-      send(res, 200, { approvals: store.listPending().map(present) });
+      send(res, 200, { approvals: store.listPending().map(presentApproval) });
       return;
     }
 
@@ -174,7 +175,7 @@ export async function startApprovalServer(options: ApprovalServerOptions): Promi
       }
       const result = store.decide(approvalId, parsed.data);
       if (result.ok) {
-        send(res, 200, { approval: present(result.approval) });
+        send(res, 200, { approval: presentApproval(result.approval) });
         return;
       }
       const status = { NOT_FOUND: 404, EXPIRED: 410, ALREADY_DECIDED: 409, INVALID_INPUT: 400 }[result.code];
@@ -276,19 +277,7 @@ export function createJsonWebhookNotifier(
   url: string,
   options: JsonWebhookOptions = {},
 ): (approval: ApprovalView, signal: AbortSignal) => Promise<void> {
-  const target = new URL(url);
-  if (target.protocol !== "https:" && !(target.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(target.hostname))) {
-    throw new Error("Webhook URL must use https (plain http is only allowed for loopback)");
-  }
-  return async (approval, signal) => {
-    const response = await fetch(target, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...options.headers },
-      body: JSON.stringify(options.format ? options.format(approval) : present(approval)),
-      signal,
-      redirect: "error",
-    });
-    await response.body?.cancel();
-    if (!response.ok) throw new Error(`Webhook responded with HTTP ${response.status}`);
-  };
+  const target = assertSafeWebhookUrl(url);
+  return (approval, signal) =>
+    postJsonWebhook(target, options.format ? options.format(approval) : presentApproval(approval), signal, options.headers);
 }

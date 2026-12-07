@@ -52,13 +52,26 @@ export interface GatewayOptions {
   readonly now?: () => Date;
   /** Operational log sink. Must never be stdout (default: stderr). */
   readonly log?: (message: string) => void;
+  /**
+   * Interval between MCP progress notifications while a call waits for human
+   * approval (default 10 000 ms). Keeps clients that reset their request
+   * timeout on progress from giving up on long approvals.
+   */
+  readonly approvalProgressIntervalMs?: number;
 }
+
+/** Sends one MCP `notifications/progress` for the current request. */
+export type ProgressReporter = (progress: number, message: string) => Promise<void>;
 
 export interface CallContext {
   readonly signal?: AbortSignal | undefined;
   readonly agentId?: string | undefined;
   readonly userId?: string | undefined;
+  /** Present only when the client sent `_meta.progressToken`. */
+  readonly reportProgress?: ProgressReporter | undefined;
 }
+
+export const DEFAULT_APPROVAL_PROGRESS_INTERVAL_MS = 10_000;
 
 type ToolCallParams = CallToolRequest["params"];
 
@@ -188,7 +201,13 @@ export class Gateway {
         await audit("approval_requested", `Approval requested (approvalId=${approvalId}, ttl=${ttlSeconds}s): ${decision.reason}`);
         this.#log(`approval required for ${tool} (approvalId=${approvalId}, expires in ${ttlSeconds}s)`);
 
-        const outcome = await this.#o.approvals.waitForDecision(approvalId, ttlSeconds * 1000, ctx.signal);
+        const stopProgress = this.#startApprovalProgress(ctx, approvalId, ttlSeconds);
+        let outcome: Awaited<ReturnType<ApprovalStore["waitForDecision"]>>;
+        try {
+          outcome = await this.#o.approvals.waitForDecision(approvalId, ttlSeconds * 1000, ctx.signal);
+        } finally {
+          stopProgress();
+        }
         switch (outcome) {
           case "denied":
             await audit("approval_denied", `Approval denied by a human approver (approvalId=${approvalId})`);
@@ -246,6 +265,34 @@ export class Gateway {
     return result;
   }
 
+  /**
+   * While waiting for a human, periodically tell the client we are alive.
+   * Returns a stop function; the interval never outlives the wait.
+   * The message carries only the approvalId and remaining time (no arguments).
+   */
+  #startApprovalProgress(ctx: CallContext, approvalId: string, ttlSeconds: number): () => void {
+    const report = ctx.reportProgress;
+    if (report === undefined) return () => undefined;
+
+    const intervalMs = Math.max(1, this.#o.approvalProgressIntervalMs ?? DEFAULT_APPROVAL_PROGRESS_INTERVAL_MS);
+    const startedAt = Date.now();
+    let progress = 0;
+    let stopped = false;
+    const send = (): void => {
+      if (stopped) return;
+      progress += 1;
+      const remaining = Math.max(0, Math.ceil(ttlSeconds - (Date.now() - startedAt) / 1000));
+      // Notification failures (e.g. client gone) must never affect the decision.
+      report(progress, `Waiting for human approval (approvalId: ${approvalId}, expires in ${remaining}s)`).catch(() => undefined);
+    };
+    send();
+    const timer = setInterval(send, intervalMs);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }
+
   async #audit(event: AuditEvent): Promise<void> {
     try {
       await this.#o.audit.log(event);
@@ -259,8 +306,18 @@ export class Gateway {
 export function createGatewayServer(gateway: Gateway, info = { name: "gatezero", version: "0.1.0" }): Server {
   const server = new Server(info, { capabilities: { tools: {} } });
   server.setRequestHandler(ListToolsRequestSchema, (request, extra) => gateway.listTools(request.params, extra.signal));
-  server.setRequestHandler(CallToolRequestSchema, (request, extra) =>
-    gateway.handleToolCall(request.params, { signal: extra.signal, agentId: server.getClientVersion()?.name }),
-  );
+  server.setRequestHandler(CallToolRequestSchema, (request, extra) => {
+    const progressToken = request.params._meta?.progressToken;
+    const reportProgress: ProgressReporter | undefined =
+      progressToken === undefined
+        ? undefined
+        : (progress, message) =>
+            extra.sendNotification({ method: "notifications/progress", params: { progressToken, progress, message } });
+    return gateway.handleToolCall(request.params, {
+      signal: extra.signal,
+      agentId: server.getClientVersion()?.name,
+      reportProgress,
+    });
+  });
   return server;
 }

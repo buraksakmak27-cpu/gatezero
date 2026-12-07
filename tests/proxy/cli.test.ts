@@ -207,3 +207,18 @@ describe("gatezero approve", () => {
     expect(missing.err()).toContain("GATEZERO_APPROVAL_TOKEN is not set");
   });
 });
+
+describe("gatezero run --slack-webhook-env (fail-closed startup)", () => {
+  it.each<[string, Record<string, string>, RegExp]>([
+    ["env var not set", { GZ_TEST_MOCK_TOKEN: "x" }, /SLACK_URL \(Slack webhook URL\) is not set/],
+    ["plain-http webhook", { GZ_TEST_MOCK_TOKEN: "x", SLACK_URL: "http://hooks.slack.com/services/T/B/SECRETPART" }, /https/],
+  ])("%s -> exit 1", async (_label, env, message) => {
+    const dir = await tempDir();
+    const io = captureIO(env);
+    const code = await main(["run", "--policy", await writePolicy(dir), "--server", "mock", "--slack-webhook-env", "SLACK_URL"], io);
+    expect(code).toBe(1);
+    expect(io.err()).toMatch(message);
+    expect(io.err()).not.toContain("SECRETPART");
+    expect(io.out()).toBe("");
+  });
+});

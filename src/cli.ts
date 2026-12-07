@@ -4,6 +4,7 @@
  *
  *   gatezero run --policy <path> --server <serverId> [--approval-port <port>]
  *                [--approval-token-env <ENV>] [--webhook-url <url>]
+ *                [--slack-webhook-env <ENV>]
  *   gatezero verify-audit --file <path> [--expected-last-hash <hex>]
  *   gatezero approve list --url <url> [--token-env <ENV>]
  *   gatezero approve decide <id> (--allow | --deny) --approver <name> --url <url>
@@ -18,7 +19,8 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { createJsonWebhookNotifier, generateApprovalToken, MIN_TOKEN_LENGTH, startApprovalServer, type ApprovalServer } from "./approval/http-server.js";
-import { ApprovalStore } from "./approval/store.js";
+import { createSlackWebhookNotifier } from "./approval/slack.js";
+import { ApprovalStore, type ApprovalView } from "./approval/store.js";
 import { DETECTOR_NAMES } from "./audit/detectors.js";
 import { AuditLogger } from "./audit/logger.js";
 import type { RedactionConfig } from "./audit/redactor.js";
@@ -45,6 +47,7 @@ const USAGE = `GateZero Core ${VERSION} - deterministic MCP authorization gatewa
 Usage:
   gatezero run --policy <path> --server <serverId> [--approval-port <port>]
                [--approval-token-env <ENV>] [--webhook-url <url>]
+               [--slack-webhook-env <ENV>]
   gatezero verify-audit --file <path> [--expected-last-hash <hex>]
   gatezero approve list --url <url> [--token-env <ENV>]
   gatezero approve decide <id> (--allow | --deny) --approver <name> --url <url>
@@ -102,6 +105,7 @@ async function runCommand(args: readonly string[], io: CliIO): Promise<number> {
     "approval-port": { type: "string" },
     "approval-token-env": { type: "string" },
     "webhook-url": { type: "string" },
+    "slack-webhook-env": { type: "string" },
   });
   const policyPath = resolve(required(values.policy, "--policy"));
   const serverId = required(values.server, "--server");
@@ -156,17 +160,38 @@ async function runCommand(args: readonly string[], io: CliIO): Promise<number> {
     token = generateApprovalToken();
   }
 
-  // 5. Approval server (+ optional webhook)
+  // 5. Approval server (+ optional notifiers). With any notifier configured,
+  //    a failed notification denies the request (fail-closed).
   const approvals = new ApprovalStore();
-  let onRequestCreated;
+  type Notifier = (approval: ApprovalView, signal: AbortSignal) => Promise<void>;
+  const notifiers: Notifier[] = [];
+  let approvalServer: ApprovalServer | undefined;
   if (values["webhook-url"] !== undefined) {
     try {
-      onRequestCreated = createJsonWebhookNotifier(values["webhook-url"]);
+      notifiers.push(createJsonWebhookNotifier(values["webhook-url"]));
     } catch (err: unknown) {
       return fail(`--webhook-url: ${errorMessage(err)}`);
     }
   }
-  let approvalServer: ApprovalServer;
+  const slackEnv = values["slack-webhook-env"];
+  if (slackEnv !== undefined) {
+    // Read from the environment so the webhook URL (which embeds its own secret) never shows up in argv / ps.
+    const slackUrl = io.env[slackEnv];
+    if (slackUrl === undefined || slackUrl.length === 0) return fail(`environment variable ${slackEnv} (Slack webhook URL) is not set`);
+    try {
+      notifiers.push(
+        createSlackWebhookNotifier(slackUrl, {
+          approvalUrl: () => approvalServer?.url,
+          tokenEnv: tokenEnv ?? DEFAULT_TOKEN_ENV,
+        }),
+      );
+    } catch (err: unknown) {
+      return fail(`--slack-webhook-env ${slackEnv}: ${errorMessage(err)}`);
+    }
+  }
+  const onRequestCreated: Notifier | undefined =
+    notifiers.length === 0 ? undefined : async (approval, signal) => void (await Promise.all(notifiers.map((n) => n(approval, signal))));
+
   try {
     approvalServer = await startApprovalServer({
       store: approvals,
@@ -178,6 +203,7 @@ async function runCommand(args: readonly string[], io: CliIO): Promise<number> {
   } catch (err: unknown) {
     return fail(`approval server: ${errorMessage(err)}`);
   }
+  const approvalApi: ApprovalServer = approvalServer;
 
   // 6. Downstream MCP server (minimal env + this server's credentials only)
   let downstream: DownstreamConnection;
@@ -189,7 +215,7 @@ async function runCommand(args: readonly string[], io: CliIO): Promise<number> {
       onClose: () => log(`downstream server "${serverId}" disconnected; tool calls will fail closed`),
     });
   } catch (err: unknown) {
-    await approvalServer.close();
+    await approvalApi.close();
     return fail(`cannot start downstream server "${serverId}": ${errorMessage(err)}`);
   }
 
@@ -199,13 +225,13 @@ async function runCommand(args: readonly string[], io: CliIO): Promise<number> {
 
   log(`GateZero ${VERSION} | policy ${policy.name} (sha256 ${loaded.policyHash.slice(0, 16)}...) | server ${serverId}`);
   log(`audit log: ${audit.path} (resuming at seq ${audit.seq})`);
-  log(`approval server: ${approvalServer.url}`);
+  log(`approval server: ${approvalApi.url}`);
   if (tokenEnv === undefined) {
     log(`ephemeral approval token (valid until exit): ${token}`);
     log(`  in another terminal:  export ${DEFAULT_TOKEN_ENV}=<token above>`);
-    log(`  then:                 gatezero approve list --url ${approvalServer.url}`);
+    log(`  then:                 gatezero approve list --url ${approvalApi.url}`);
   } else {
-    log(`  approve from another terminal: gatezero approve list --url ${approvalServer.url} --token-env ${tokenEnv}`);
+    log(`  approve from another terminal: gatezero approve list --url ${approvalApi.url} --token-env ${tokenEnv}`);
   }
 
   let finish: (() => void) | undefined;
@@ -227,7 +253,7 @@ async function runCommand(args: readonly string[], io: CliIO): Promise<number> {
   const steps: [string, () => Promise<void>][] = [
     ["mcp server", () => mcpServer.close()],
     ["downstream", () => downstream.close()],
-    ["approval server", () => approvalServer.close()],
+    ["approval server", () => approvalApi.close()],
     ["audit log", () => audit.flush()],
   ];
   for (const [name, step] of steps) {

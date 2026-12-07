@@ -1,0 +1,135 @@
+# GateZero Core — starter policy for a PostgreSQL MCP server (v0.1 schema)
+#
+# Goal: single-statement SELECTs run freely, anything that changes data or
+# schema waits for a human, DROP / TRUNCATE are refused outright.
+#
+# IMPORTANT — what a policy can and cannot do here:
+#   GateZero conditions are deterministic string checks, not a SQL parser.
+#   They are a guard rail on top of database permissions, not a replacement:
+#     * Connect `query` with a READ-ONLY database role (or a server that runs
+#       queries in a READ ONLY transaction). A SELECT can still have side
+#       effects (e.g. SELECT ... INTO, volatile functions); only the database
+#       can rule those out.
+#     * Mixed-case keywords (e.g. "dRoP") slip past the hard-deny rules below,
+#       but such statements still never run silently: they are not a plain
+#       SELECT, so `query` denies them by default and `execute` sends them to a
+#       human.
+#   Statements must be written without a trailing ';' (a ';' anywhere means
+#   "multiple statements" and is denied). Leading whitespace or lowercase
+#   'select' variants not listed below are denied by default (fail-closed).
+#
+# Tool names: `query` (reads, argument `sql`) follows the reference
+# @modelcontextprotocol/server-postgres; `execute` stands for whatever write
+# tool your server exposes. Check `tools/list` and adjust.
+
+version: 1
+name: postgres-guarded
+description: Single-statement SELECTs allowed, mutations approved by a human, DROP/TRUNCATE denied.
+
+default: deny
+
+servers:
+  postgres:
+    command: npx
+    # Use a server that reads its connection string from the environment, so
+    # the password never appears in process arguments.
+    args: ["-y", "<your-postgres-mcp-server>"]
+    credentials:
+      DATABASE_URL: { from: env, key: GATEZERO_DATABASE_URL }
+
+rules:
+  # ---- Hard denies (always win) ----
+  - id: deny-multi-statement
+    effect: deny
+    server: postgres
+    tools: [query, execute]
+    conditions:
+      - { arg: sql, glob: "*;*" }
+    reason: Multiple statements in one call are not allowed.
+
+  - id: deny-drop-upper
+    effect: deny
+    server: postgres
+    tools: [query, execute]
+    conditions:
+      - { arg: sql, glob: "*DROP *" }
+    reason: DROP is prohibited.
+
+  - id: deny-drop-lower
+    effect: deny
+    server: postgres
+    tools: [query, execute]
+    conditions:
+      - { arg: sql, glob: "*drop *" }
+    reason: DROP is prohibited.
+
+  - id: deny-drop-title
+    effect: deny
+    server: postgres
+    tools: [query, execute]
+    conditions:
+      - { arg: sql, glob: "*Drop *" }
+    reason: DROP is prohibited.
+
+  - id: deny-truncate-upper
+    effect: deny
+    server: postgres
+    tools: [query, execute]
+    conditions:
+      - { arg: sql, glob: "*TRUNCATE*" }
+    reason: TRUNCATE is prohibited.
+
+  - id: deny-truncate-lower
+    effect: deny
+    server: postgres
+    tools: [query, execute]
+    conditions:
+      - { arg: sql, glob: "*truncate*" }
+    reason: TRUNCATE is prohibited.
+
+  - id: deny-truncate-title
+    effect: deny
+    server: postgres
+    tools: [query, execute]
+    conditions:
+      - { arg: sql, glob: "*Truncate*" }
+    reason: TRUNCATE is prohibited.
+
+  # ---- Human approval for every mutation (INSERT/UPDATE/DELETE/ALTER/CREATE/...) ----
+  - id: approve-mutations
+    effect: require_approval
+    server: postgres
+    tools: [execute]
+    approval: { ttl_seconds: 300 }
+    reason: Data and schema changes require a human approval.
+
+  # ---- Allowed reads: a single statement starting with SELECT ----
+  - id: allow-select-upper
+    effect: allow
+    server: postgres
+    tools: [query]
+    conditions:
+      - { arg: sql, starts_with: "SELECT " }
+    reason: Read-only single-statement query.
+
+  - id: allow-select-lower
+    effect: allow
+    server: postgres
+    tools: [query]
+    conditions:
+      - { arg: sql, starts_with: "select " }
+    reason: Read-only single-statement query.
+
+  - id: allow-list-schema
+    effect: allow
+    server: postgres
+    tools: [list_tables, list_schemas, describe_table]
+    reason: Schema introspection.
+
+audit:
+  sink: file
+  path: ./logs/gatezero-postgres-audit.jsonl
+  hash_chain: true
+  redact:
+    keys: [token, authorization, password, secret, api_key, database_url]
+    detectors: [github_token, openai_key, anthropic_key, aws_access_key, jwt, private_key, email]

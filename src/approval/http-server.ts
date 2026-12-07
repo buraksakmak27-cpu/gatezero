@@ -9,6 +9,9 @@
  *   argsHash), never raw arguments.
  *
  * Endpoints:
+ *   GET  /                       operator web console (no secrets in the page; strict CSP)
+ *   POST /webhooks/slack/interactions  Slack buttons (only with `slackSigningSecret`;
+ *                                authenticated by Slack's HMAC signature, not the Bearer token)
  *   GET  /approvals/pending
  *   POST /approvals/:id/decide   { decision: "approve"|"deny", approverId, comment? }
  *   GET  /kill-switch            breaker status              (when `killSwitch` is given)
@@ -25,6 +28,8 @@ import type { AddressInfo } from "node:net";
 import { z } from "zod";
 import { APPROVAL_ID_PATTERN, type ApprovalStore, type ApprovalView } from "./store.js";
 import { assertSafeWebhookUrl, postJsonWebhook } from "./webhook.js";
+import { handleSlackInteraction } from "./slack.js";
+import { CONSOLE_HEADERS, CONSOLE_HTML } from "./web-ui.js";
 import type { BreakerStatus } from "../limits/breaker.js";
 
 /** The kill-switch controls the HTTP API needs (implemented by CircuitBreaker). */
@@ -57,7 +62,15 @@ export interface ApprovalServerOptions {
   readonly onNotifyError?: (approvalId: string, error: unknown) => void;
   /** Exposes the /kill-switch endpoints (404 without it). */
   readonly killSwitch?: KillSwitchControl;
+  /** Slack app signing secret: mounts POST /webhooks/slack/interactions (404 without it). */
+  readonly slackSigningSecret?: string;
+  /** Clock for Slack signature freshness (epoch ms, default Date.now). */
+  readonly now?: () => number;
 }
+
+const SLACK_INTERACTIONS_ROUTE = "/webhooks/slack/interactions";
+/** Slack interaction payloads embed the whole message, so they can be larger than API bodies. */
+const MAX_SLACK_BODY_BYTES = 256 * 1024;
 
 export interface ApprovalServer {
   /** Base URL, e.g. http://127.0.0.1:53211 */
@@ -119,6 +132,22 @@ function send(res: ServerResponse, status: number, body: unknown, extraHeaders: 
   res.end(payload);
 }
 
+async function readRawBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req as AsyncIterable<Buffer>) {
+    size += chunk.length;
+    if (size > maxBytes) throw new HttpError(413, "Request body too large");
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+const header = (req: IncomingMessage, name: string): string | undefined => {
+  const value = req.headers[name];
+  return typeof value === "string" ? value : undefined;
+};
+
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   const contentType = req.headers["content-type"] ?? "";
   if (!/^application\/json(\s*;.*)?$/i.test(contentType)) {
@@ -167,16 +196,51 @@ export async function startApprovalServer(options: ApprovalServerOptions): Promi
   let port = 0;
 
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    const path = new URL(req.url ?? "/", `http://${LOOPBACK}`).pathname;
+
+    // Slack interactions: authenticated by Slack's HMAC signature over the raw
+    // body (they arrive through a tunnel, so the Host check does not apply).
+    if (path === SLACK_INTERACTIONS_ROUTE) {
+      const secret = options.slackSigningSecret;
+      if (secret === undefined || secret.length === 0) throw new HttpError(404, "Not found");
+      if (req.method !== "POST") throw new HttpError(405, "Method not allowed");
+      const rawBody = await readRawBody(req, MAX_SLACK_BODY_BYTES);
+      const result = handleSlackInteraction({
+        signingSecret: secret,
+        headers: {
+          timestamp: header(req, "x-slack-request-timestamp"),
+          signature: header(req, "x-slack-signature"),
+          contentType: header(req, "content-type"),
+        },
+        rawBody,
+        now: (options.now ?? Date.now)(),
+        store,
+      });
+      send(res, result.status, result.body);
+      if (result.responseUrl !== undefined) {
+        // Slack ignores response bodies for block_actions: update the message via response_url.
+        const target = new URL(result.responseUrl);
+        void postJsonWebhook(target, result.body, AbortSignal.timeout(5000)).catch(() => undefined);
+      }
+      return;
+    }
+
     const host = (req.headers.host ?? "").toLowerCase();
     if (host !== `${LOOPBACK}:${port}` && host !== `localhost:${port}`) {
       throw new HttpError(421, "Misdirected request");
     }
+    // Operator console: public page with no secrets (the token is pasted by the operator).
+    if (path === "/" && (req.method === "GET" || req.method === "HEAD")) {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Length": Buffer.byteLength(CONSOLE_HTML), ...CONSOLE_HEADERS });
+      res.end(req.method === "HEAD" ? undefined : CONSOLE_HTML);
+      return;
+    }
+    if (path === "/favicon.ico") throw new HttpError(404, "Not found");
+
     if (!tokenMatches(req.headers.authorization, expectedDigest)) {
       send(res, 401, { error: "Unauthorized" }, { "WWW-Authenticate": 'Bearer realm="gatezero-approvals"' });
       return;
     }
-
-    const path = new URL(req.url ?? "/", `http://${LOOPBACK}`).pathname;
 
     if (path === "/approvals/pending") {
       if (req.method !== "GET") throw new HttpError(405, "Method not allowed");

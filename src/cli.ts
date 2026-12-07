@@ -4,7 +4,7 @@
  *
  *   gatezero run --policy <path> --server <serverId> [--approval-port <port>]
  *                [--approval-token-env <ENV>] [--webhook-url <url>]
- *                [--slack-webhook-env <ENV>]
+ *                [--slack-webhook-env <ENV>] [--slack-signing-secret-env <ENV>]
  *                [--signing-key-env <ENV> | --signing-key-file <path>]
  *                [--delegation-root-key <root.pub>]...
  *   gatezero keygen --out-dir <dir> [--force]
@@ -86,7 +86,7 @@ const USAGE = `GateZero Core ${VERSION} - deterministic MCP authorization gatewa
 Usage:
   gatezero run --policy <path> --server <serverId> [--approval-port <port>]
                [--approval-token-env <ENV>] [--webhook-url <url>]
-               [--slack-webhook-env <ENV>]
+               [--slack-webhook-env <ENV>] [--slack-signing-secret-env <ENV>]
                [--signing-key-env <ENV> | --signing-key-file <path>]
                [--delegation-root-key <root.pub>]...
   gatezero keygen --out-dir <dir> [--force]
@@ -217,6 +217,7 @@ async function runCommand(args: readonly string[], io: CliIO): Promise<number> {
     "approval-token-env": { type: "string" },
     "webhook-url": { type: "string" },
     "slack-webhook-env": { type: "string" },
+    "slack-signing-secret-env": { type: "string" },
     "signing-key-env": { type: "string" },
     "signing-key-file": { type: "string" },
     "delegation-root-key": { type: "string", multiple: true },
@@ -316,7 +317,20 @@ async function runCommand(args: readonly string[], io: CliIO): Promise<number> {
       return fail(`--webhook-url: ${errorMessage(err)}`);
     }
   }
+  // Slack app signing secret (from env, never argv): enables signed one-click buttons.
+  let slackSigningSecret: string | undefined;
+  const signingSecretEnv = values["slack-signing-secret-env"];
+  if (signingSecretEnv !== undefined) {
+    const secret = io.env[signingSecretEnv];
+    if (secret === undefined || secret.trim().length === 0) {
+      return fail(`environment variable ${signingSecretEnv} (Slack signing secret) is not set`);
+    }
+    slackSigningSecret = secret.trim();
+  }
   const slackEnv = values["slack-webhook-env"];
+  if (slackSigningSecret !== undefined && slackEnv === undefined) {
+    log("warning: --slack-signing-secret-env without --slack-webhook-env: the interactions endpoint is mounted but no messages with buttons are sent");
+  }
   if (slackEnv !== undefined) {
     // Read from the environment so the webhook URL (which embeds its own secret) never shows up in argv / ps.
     const slackUrl = io.env[slackEnv];
@@ -326,6 +340,7 @@ async function runCommand(args: readonly string[], io: CliIO): Promise<number> {
         createSlackWebhookNotifier(slackUrl, {
           approvalUrl: () => approvalServer?.url,
           tokenEnv: tokenEnv ?? DEFAULT_TOKEN_ENV,
+          interactive: slackSigningSecret !== undefined,
         }),
       );
     } catch (err: unknown) {
@@ -341,6 +356,7 @@ async function runCommand(args: readonly string[], io: CliIO): Promise<number> {
       token,
       port,
       killSwitch: breaker,
+      ...(slackSigningSecret !== undefined ? { slackSigningSecret } : {}),
       ...(onRequestCreated !== undefined ? { onRequestCreated, notifyFailurePolicy: "deny" as const } : {}),
       onNotifyError: (id, err) => log(`approval notification failed for ${id}: ${errorMessage(err)}`),
     });
@@ -382,6 +398,10 @@ async function runCommand(args: readonly string[], io: CliIO): Promise<number> {
   log(`GateZero ${VERSION} | policy ${policy.name} (sha256 ${loaded.policyHash.slice(0, 16)}...) | server ${serverId}`);
   log(`audit log: ${audit.path} (resuming at seq ${audit.seq})`);
   log(`approval server: ${approvalApi.url}`);
+  log(`web console: ${approvalApi.url}/ (paste the approval token to unlock)`);
+  if (slackSigningSecret !== undefined) {
+    log(`slack interactions: POST ${approvalApi.url}/webhooks/slack/interactions (expose it through a tunnel; requests are HMAC-verified)`);
+  }
   const limits = policy.limits;
   log(
     limits === undefined

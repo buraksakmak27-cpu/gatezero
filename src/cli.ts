@@ -6,6 +6,7 @@
  *                [--approval-token-env <ENV>] [--webhook-url <url>]
  *                [--slack-webhook-env <ENV>]
  *                [--signing-key-env <ENV> | --signing-key-file <path>]
+ *                [--delegation-root-key <root.pub>]...
  *   gatezero keygen --out-dir <dir> [--force]
  *   gatezero verify-audit --file <path> [--public-key <path>] [--require-signatures]
  *                [--checkpoint <path>] [--expected-last-hash <hex>]
@@ -14,6 +15,14 @@
  *   gatezero export-proof --file <path> --out <path> [--public-key <path>]
  *                [--checkpoint <path>]
  *   gatezero verify-proof --bundle <path> [--public-key <path>] [--key-id <id>]
+ *   gatezero token mint --signing-key <root.key> --principal <id> --subject <agent>
+ *                --subject-key <agent.pub> --servers <a,b> --tools <x,y>
+ *                (--ttl <seconds> | --expires-at <iso>) [--max-depth <n>] [--out <chain.json>]
+ *   gatezero token delegate --chain <chain.json> --signing-key <issuer.key> --subject <agent>
+ *                --subject-key <agent.pub> --servers <a,b> --tools <x,y>
+ *                [--ttl <seconds> | --expires-at <iso>] [--max-depth <n>] [--out <chain.json>]
+ *   gatezero token verify --chain <chain.json> --delegation-root-key <root.pub>...
+ *                --server <id> --tool <name>
  *   gatezero approve list --url <url> [--token-env <ENV>]
  *   gatezero approve decide <id> (--allow | --deny) --approver <name> --url <url>
  *                [--token-env <ENV>] [--comment <text>]
@@ -35,7 +44,17 @@ import { AuditLogger } from "./audit/logger.js";
 import type { RedactionConfig } from "./audit/redactor.js";
 import { checkEntryLine } from "./audit/entry.js";
 import { exportProofBundle, readAuditLogLines, serializeProofBundle, verifyProofBundle } from "./audit/proof.js";
-import { createSignedCheckpoint, generateSigningKeyPair, loadSigningKey, SigningKeyError, type SigningKey } from "./audit/signing.js";
+import {
+  createSignedCheckpoint,
+  generateSigningKeyPair,
+  loadPublicKey,
+  loadSigningKey,
+  SigningKeyError,
+  type PublicVerificationKey,
+  type SigningKey,
+} from "./audit/signing.js";
+import { createRootDelegation, DelegationError, delegateToken, type DelegationToken } from "./delegation/token.js";
+import { verifyDelegationChain } from "./delegation/verifier.js";
 import { verifyAuditLines, verifyAuditLog, type VerifyOptions } from "./audit/verifier.js";
 import { resolveServerCredentials, SecretResolutionError } from "./config/secrets.js";
 import { loadPolicyFromFile } from "./policy/loader.js";
@@ -61,6 +80,7 @@ Usage:
                [--approval-token-env <ENV>] [--webhook-url <url>]
                [--slack-webhook-env <ENV>]
                [--signing-key-env <ENV> | --signing-key-file <path>]
+               [--delegation-root-key <root.pub>]...
   gatezero keygen --out-dir <dir> [--force]
   gatezero verify-audit --file <path> [--public-key <path>] [--require-signatures]
                [--checkpoint <path>] [--expected-last-hash <hex>]
@@ -69,6 +89,14 @@ Usage:
   gatezero export-proof --file <path> --out <path> [--public-key <path>]
                [--checkpoint <path>]
   gatezero verify-proof --bundle <path> [--public-key <path>] [--key-id <id>]
+  gatezero token mint --signing-key <root.key> --principal <id> --subject <agent>
+               --subject-key <agent.pub> --servers <a,b> --tools <x,y>
+               (--ttl <seconds> | --expires-at <iso>) [--max-depth <n>] [--out <chain.json>]
+  gatezero token delegate --chain <chain.json> --signing-key <issuer.key> --subject <agent>
+               --subject-key <agent.pub> --servers <a,b> --tools <x,y>
+               [--ttl <seconds> | --expires-at <iso>] [--max-depth <n>] [--out <chain.json>]
+  gatezero token verify --chain <chain.json> --delegation-root-key <root.pub>...
+               --server <id> --tool <name>
   gatezero approve list --url <url> [--token-env <ENV>]
   gatezero approve decide <id> (--allow | --deny) --approver <name> --url <url>
                [--token-env <ENV>] [--comment <text>]
@@ -81,14 +109,19 @@ class UsageError extends Error {}
 
 const errorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
-function parse<T extends Record<string, { type: "string" | "boolean" }>>(
+type OptionSpec = { type: "string" | "boolean"; multiple?: boolean };
+type ParsedValues<T extends Record<string, OptionSpec>> = {
+  [K in keyof T]?: T[K] extends { multiple: true } ? string[] : T[K]["type"] extends "string" ? string : boolean;
+};
+
+function parse<T extends Record<string, OptionSpec>>(
   args: readonly string[],
   options: T,
   allowPositionals = false,
-): { values: { [K in keyof T]?: T[K]["type"] extends "string" ? string : boolean }; positionals: string[] } {
+): { values: ParsedValues<T>; positionals: string[] } {
   try {
     const { values, positionals } = parseArgs({ args: [...args], options, strict: true, allowPositionals });
-    return { values: values as { [K in keyof T]?: T[K]["type"] extends "string" ? string : boolean }, positionals };
+    return { values: values as ParsedValues<T>, positionals };
   } catch (err: unknown) {
     throw new UsageError(errorMessage(err));
   }
@@ -119,6 +152,19 @@ async function readJsonFile(path: string, label: string): Promise<unknown> {
   } catch {
     throw new Error(`${label} ${path} is not valid JSON`);
   }
+}
+
+async function loadPublicKeys(paths: readonly string[]): Promise<PublicVerificationKey[]> {
+  const keys: PublicVerificationKey[] = [];
+  for (const path of paths) {
+    const pem = await readTextFile(resolve(path), "public key", 16 * 1024);
+    try {
+      keys.push(loadPublicKey(pem));
+    } catch (err: unknown) {
+      throw new Error(`${resolve(path)}: ${errorMessage(err)}`);
+    }
+  }
+  return keys;
 }
 
 /** --signing-key-env / --signing-key-file (mutually exclusive); undefined if neither. */
@@ -160,6 +206,7 @@ async function runCommand(args: readonly string[], io: CliIO): Promise<number> {
     "slack-webhook-env": { type: "string" },
     "signing-key-env": { type: "string" },
     "signing-key-file": { type: "string" },
+    "delegation-root-key": { type: "string", multiple: true },
   });
   if (values["signing-key-env"] !== undefined && values["signing-key-file"] !== undefined) {
     throw new UsageError("Use only one of --signing-key-env or --signing-key-file");
@@ -185,6 +232,17 @@ async function runCommand(args: readonly string[], io: CliIO): Promise<number> {
   if (server === undefined) return fail(`server "${serverId}" is not defined in the policy`);
   if (policy.audit === undefined) return fail("the policy must define an `audit` section");
   const baseDir = dirname(policyPath);
+
+  // 1b. Delegation root keys (public). A server that requires delegation needs at least one.
+  let rootKeys: PublicVerificationKey[];
+  try {
+    rootKeys = await loadPublicKeys(values["delegation-root-key"] ?? []);
+  } catch (err: unknown) {
+    return fail(`--delegation-root-key: ${errorMessage(err)}`);
+  }
+  if (server.require_delegation && rootKeys.length === 0) {
+    return fail(`server "${serverId}" has require_delegation: true but no --delegation-root-key was given`);
+  }
 
   // 2. Credentials (resolved before anything starts; never logged)
   let secrets;
@@ -290,7 +348,9 @@ async function runCommand(args: readonly string[], io: CliIO): Promise<number> {
   }
 
   // 7. Gateway over stdio
-  const gateway = new Gateway({ loaded, serverId, audit, approvals, downstream, redaction, secrets, log });
+  if (rootKeys.length > 0) log(`delegation root keys trusted: ${rootKeys.map((k) => k.keyId).join(", ")}`);
+  const gateway = new Gateway({
+    delegation: { trustedRootKeys: rootKeys }, loaded, serverId, audit, approvals, downstream, redaction, secrets, log });
   const mcpServer = createGatewayServer(gateway);
 
   log(`GateZero ${VERSION} | policy ${policy.name} (sha256 ${loaded.policyHash.slice(0, 16)}...) | server ${serverId}`);
@@ -568,6 +628,138 @@ async function verifyProofCommand(args: readonly string[], io: CliIO): Promise<n
 }
 
 // ---------------------------------------------------------------------------
+// token (delegation chains)
+// ---------------------------------------------------------------------------
+
+const csv = (value: string | undefined, flag: string): string[] =>
+  required(value, flag)
+    .split(",")
+    .map((v) => v.trim())
+    .filter((v) => v.length > 0);
+
+function intFlag(value: string | undefined, flag: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (!/^\d+$/.test(value)) throw new UsageError(`${flag} must be a non-negative integer`);
+  return Number(value);
+}
+
+function timingFlags(values: { ttl?: string | boolean | string[]; "expires-at"?: string | boolean | string[] }): { ttlSeconds?: number; expiresAt?: string } {
+  const ttl = typeof values.ttl === "string" ? intFlag(values.ttl, "--ttl") : undefined;
+  const expiresAt = typeof values["expires-at"] === "string" ? values["expires-at"] : undefined;
+  if (ttl !== undefined && expiresAt !== undefined) throw new UsageError("Use only one of --ttl or --expires-at");
+  return { ...(ttl !== undefined ? { ttlSeconds: ttl } : {}), ...(expiresAt !== undefined ? { expiresAt } : {}) };
+}
+
+async function readChain(path: string): Promise<unknown[]> {
+  const chain = await readJsonFile(resolve(path), "delegation chain");
+  if (!Array.isArray(chain)) throw new Error(`delegation chain ${resolve(path)} must be a JSON array of tokens`);
+  return chain;
+}
+
+async function writeChain(io: CliIO, chain: readonly DelegationToken[], out: string | undefined): Promise<void> {
+  const json = `${JSON.stringify(chain, null, 2)}\n`;
+  if (out === undefined) {
+    io.stdout.write(json);
+    return;
+  }
+  await writeFile(resolve(out), json, "utf8");
+  const leaf = chain.at(-1);
+  io.stderr.write(
+    `Delegation chain (${chain.length} token${chain.length === 1 ? "" : "s"}) written to ${resolve(out)}\n` +
+      (leaf !== undefined ? `  ${[leaf.rootPrincipal, ...chain.map((t) => t.subject)].join(" -> ")}\n  expires: ${leaf.expiresAt}\n` : ""),
+  );
+}
+
+async function tokenCommand(args: readonly string[], io: CliIO): Promise<number> {
+  const [action, ...rest] = args;
+  const issueFlags = {
+    "signing-key": { type: "string" },
+    subject: { type: "string" },
+    "subject-key": { type: "string" },
+    servers: { type: "string" },
+    tools: { type: "string" },
+    ttl: { type: "string" },
+    "expires-at": { type: "string" },
+    "max-depth": { type: "string" },
+    out: { type: "string" },
+  } as const;
+
+  try {
+    if (action === "mint") {
+      const { values } = parse(rest, { ...issueFlags, principal: { type: "string" } });
+      const key = await loadSigningKey({ from: "file", key: resolve(required(values["signing-key"], "--signing-key")) });
+      const subjectKey = await readTextFile(resolve(required(values["subject-key"], "--subject-key")), "public key", 16 * 1024);
+      const token = createRootDelegation(key, {
+        rootPrincipal: required(values.principal, "--principal"),
+        subject: required(values.subject, "--subject"),
+        subjectPublicKeyPem: subjectKey,
+        scope: { servers: csv(values.servers, "--servers"), tools: csv(values.tools, "--tools") },
+        maxDepth: intFlag(values["max-depth"], "--max-depth") ?? 1,
+        ...timingFlags(values),
+      });
+      await writeChain(io, [token], values.out);
+      return 0;
+    }
+
+    if (action === "delegate") {
+      const { values } = parse(rest, { ...issueFlags, chain: { type: "string" } });
+      const chain = await readChain(required(values.chain, "--chain"));
+      const parent = chain.at(-1) as DelegationToken | undefined;
+      if (parent === undefined) throw new Error("the delegation chain is empty");
+      const key = await loadSigningKey({ from: "file", key: resolve(required(values["signing-key"], "--signing-key")) });
+      const subjectKey = await readTextFile(resolve(required(values["subject-key"], "--subject-key")), "public key", 16 * 1024);
+      const maxDepth = intFlag(values["max-depth"], "--max-depth");
+      const child = delegateToken(parent, key, {
+        subject: required(values.subject, "--subject"),
+        subjectPublicKeyPem: subjectKey,
+        scope: { servers: csv(values.servers, "--servers"), tools: csv(values.tools, "--tools") },
+        ...(maxDepth !== undefined ? { maxDepth } : {}),
+        ...timingFlags(values),
+      });
+      await writeChain(io, [...(chain as DelegationToken[]), child], values.out);
+      return 0;
+    }
+
+    if (action === "verify") {
+      const { values } = parse(rest, {
+        chain: { type: "string" },
+        "delegation-root-key": { type: "string", multiple: true },
+        server: { type: "string" },
+        tool: { type: "string" },
+      });
+      const roots = values["delegation-root-key"] ?? [];
+      if (roots.length === 0) throw new UsageError("token verify needs at least one --delegation-root-key");
+      const result = verifyDelegationChain(await readChain(required(values.chain, "--chain")), {
+        trustedRootKeys: await loadPublicKeys(roots),
+        server: required(values.server, "--server"),
+        tool: required(values.tool, "--tool"),
+        now: new Date(),
+      });
+      if (!result.ok) {
+        io.stdout.write(`INVALID: ${result.code} at token ${result.failedIndex}\n  reason: ${result.reason}\n`);
+        return 1;
+      }
+      io.stdout.write(
+        [
+          "OK: delegation chain is valid for this call",
+          `  chain:   ${result.chainPath.join(" -> ")}`,
+          `  depth:   ${result.depth}`,
+          `  expires: ${result.effectiveExpiresAt}`,
+          "",
+        ].join("\n"),
+      );
+      return 0;
+    }
+  } catch (err: unknown) {
+    if (err instanceof UsageError) throw err;
+    const message = err instanceof DelegationError ? `${err.code}: ${err.message}` : err instanceof SigningKeyError ? err.message : errorMessage(err);
+    io.stderr.write(`error: ${message}\n`);
+    return 1;
+  }
+  throw new UsageError(`Unknown token action: ${action ?? "(none)"} (expected mint, delegate or verify)`);
+}
+
+// ---------------------------------------------------------------------------
 // approve
 // ---------------------------------------------------------------------------
 
@@ -693,6 +885,8 @@ export async function main(argv: readonly string[], io: CliIO = defaultIO()): Pr
         return await verifyProofCommand(args, io);
       case "approve":
         return await approveCommand(args, io);
+      case "token":
+        return await tokenCommand(args, io);
       case "--version":
       case "version":
         io.stdout.write(`${VERSION}\n`);

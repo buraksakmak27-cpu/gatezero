@@ -191,6 +191,11 @@ export const ServerSchema = z.strictObject({
   args: z.array(z.string().max(4096)).max(256).default([]),
   /** Map of downstream env var name -> where GateZero reads the secret from. */
   credentials: z.record(EnvVarNameSchema, CredentialSourceSchema).default({}),
+  /**
+   * Every call to this server must carry a valid delegation chain
+   * (`_meta.gatezero.delegation`) rooted in a trusted key. Default false.
+   */
+  require_delegation: z.boolean().default(false),
 });
 
 export type ServerConfig = z.infer<typeof ServerSchema>;

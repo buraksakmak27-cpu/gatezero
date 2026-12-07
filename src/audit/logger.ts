@@ -240,6 +240,15 @@ export class AuditLogger {
       ...valid,
       reason: redactText(valid.reason, this.#redaction),
       arguments: this.#redact(valid.arguments ?? {}),
+      ...(valid.delegation !== undefined
+        ? {
+            delegation: {
+              rootPrincipal: redactText(valid.delegation.rootPrincipal, this.#redaction),
+              depth: valid.delegation.depth,
+              chainPath: valid.delegation.chainPath.map((p) => redactText(p, this.#redaction)),
+            },
+          }
+        : {}),
       seq: this.#seq + 1,
       timestamp: this.#now().toISOString(),
       prevHash: this.#lastHash,

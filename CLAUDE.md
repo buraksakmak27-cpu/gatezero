@@ -65,6 +65,7 @@ rejected, even if it makes a feature easier to build.
   - `src/proxy/`    — MCP stdio proxy gateway
   - `src/config/`   — schemas & secret handling
   - `src/utils/`    — shared primitives (canonical JSON + SHA-256 used by audit and approval hashing)
+  - `src/delegation/` — Ed25519 delegation chains: token issuance, scope attenuation, chain verifier
 - Unit tests with **Vitest** for every module; security-relevant behavior (fail-closed
   paths, hash-chain verification, approval mismatch/expiry, redaction) must have
   explicit tests in `tests/`.

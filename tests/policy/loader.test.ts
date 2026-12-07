@@ -71,7 +71,7 @@ describe("example-github.yaml", () => {
 describe("parsePolicy", () => {
   it("accepts a minimal policy and applies defaults", () => {
     const { policy } = unwrapPolicy(parsePolicy(MINIMAL_POLICY));
-    expect(policy.servers["github"]).toEqual({ command: "npx", args: [], credentials: {} });
+    expect(policy.servers["github"]).toEqual({ command: "npx", args: [], credentials: {}, require_delegation: false });
     expect(policy.rules).toEqual([]);
   });
 

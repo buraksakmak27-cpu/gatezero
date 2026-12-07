@@ -41,6 +41,14 @@ export const AuditEventSchema = z.strictObject({
   reason: z.string(),
   arguments: z.unknown(),
   evaluationMs: z.number().nonnegative().optional(),
+  /** Verified delegation chain behind the call (v0.2). */
+  delegation: z
+    .strictObject({
+      rootPrincipal: z.string().max(256),
+      depth: z.number().int().min(0).max(16),
+      chainPath: z.array(z.string().max(256)).min(1).max(17),
+    })
+    .optional(),
 });
 
 export const AuditEntrySchema = z.strictObject({

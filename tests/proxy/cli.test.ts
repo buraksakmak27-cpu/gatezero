@@ -379,3 +379,100 @@ describe("verify-audit / checkpoint / export-proof / verify-proof", () => {
     await expect(s.read(out, "utf8")).rejects.toThrow();
   });
 });
+
+// ---------------------------------------------------------------------------
+// v0.2: delegation (token mint / delegate / verify, run --delegation-root-key)
+// ---------------------------------------------------------------------------
+
+describe("gatezero token mint / delegate / verify", () => {
+  async function keys(dir: string, name: string): Promise<{ key: string; pub: string }> {
+    expect(await main(["keygen", "--out-dir", join(dir, name)], captureIO())).toBe(0);
+    return { key: join(dir, name, "gatezero-signing.key"), pub: join(dir, name, "gatezero-signing.pub") };
+  }
+
+  async function chainSetup() {
+    const dir = await tempDir();
+    const root = await keys(dir, "root");
+    const planner = await keys(dir, "planner");
+    const coder = await keys(dir, "coder");
+    const rootChain = join(dir, "root-chain.json");
+    const chain = join(dir, "chain.json");
+    const mint = captureIO();
+    expect(
+      await main(
+        ["token", "mint", "--signing-key", root.key, "--principal", "user:alice", "--subject", "planner-agent", "--subject-key", planner.pub,
+          "--servers", "github", "--tools", "get_*,create_issue", "--ttl", "3600", "--max-depth", "2", "--out", rootChain],
+        mint,
+      ),
+    ).toBe(0);
+    expect(mint.err()).toMatch(/user:alice -> planner-agent/);
+    const delegate = captureIO();
+    expect(
+      await main(
+        ["token", "delegate", "--chain", rootChain, "--signing-key", planner.key, "--subject", "coder-agent", "--subject-key", coder.pub,
+          "--servers", "github", "--tools", "get_*", "--ttl", "600", "--out", chain],
+        delegate,
+      ),
+    ).toBe(0);
+    expect(delegate.err()).toMatch(/user:alice -> planner-agent -> coder-agent/);
+    return { dir, root, planner, coder, rootChain, chain };
+  }
+
+  it("mint -> delegate -> verify round trip", async () => {
+    const s = await chainSetup();
+    const io = captureIO();
+    expect(await main(["token", "verify", "--chain", s.chain, "--delegation-root-key", s.root.pub, "--server", "github", "--tool", "get_repo"], io)).toBe(0);
+    expect(io.out()).toMatch(/chain:\s+user:alice -> planner-agent -> coder-agent/);
+    expect(io.out()).toMatch(/depth:\s+1/);
+  });
+
+  it("verify reports SCOPE_DENIED / UNTRUSTED_ROOT with exit 1", async () => {
+    const s = await chainSetup();
+    const scope = captureIO();
+    expect(await main(["token", "verify", "--chain", s.chain, "--delegation-root-key", s.root.pub, "--server", "github", "--tool", "create_issue"], scope)).toBe(1);
+    expect(scope.out()).toMatch(/INVALID: SCOPE_DENIED at token 1/);
+    const untrusted = captureIO();
+    expect(await main(["token", "verify", "--chain", s.chain, "--delegation-root-key", s.planner.pub, "--server", "github", "--tool", "get_repo"], untrusted)).toBe(1);
+    expect(untrusted.out()).toMatch(/UNTRUSTED_ROOT/);
+  });
+
+  it("delegate refuses to widen scope or use the wrong key (exit 1)", async () => {
+    const s = await chainSetup();
+    const wide = captureIO();
+    expect(
+      await main(["token", "delegate", "--chain", s.rootChain, "--signing-key", s.planner.key, "--subject", "coder-agent", "--subject-key", s.coder.pub, "--servers", "github", "--tools", "delete_*"], wide),
+    ).toBe(1);
+    expect(wide.err()).toMatch(/PRIVILEGE_ESCALATION/);
+    const wrongKey = captureIO();
+    expect(
+      await main(["token", "delegate", "--chain", s.rootChain, "--signing-key", s.coder.key, "--subject", "x", "--subject-key", s.coder.pub, "--servers", "github", "--tools", "get_*"], wrongKey),
+    ).toBe(1);
+    expect(wrongKey.err()).toMatch(/ISSUER_KEY_MISMATCH/);
+  });
+
+  it("verify without a root key is a usage error", async () => {
+    const s = await chainSetup();
+    expect(await main(["token", "verify", "--chain", s.chain, "--server", "github", "--tool", "get_repo"], captureIO())).toBe(2);
+  });
+
+  it("run: require_delegation without --delegation-root-key fails startup; a bad root key file fails too", async () => {
+    const dir = await tempDir();
+    const policy = join(dir, "policy.yaml");
+    await writeFile(
+      policy,
+      policyYaml({ mockArgs: ["unused.js"], auditPath: join(dir, "audit.jsonl") }).replace(
+        "      MOCK_API_TOKEN: { from: env, key: GZ_TEST_MOCK_TOKEN }",
+        "      MOCK_API_TOKEN: { from: env, key: GZ_TEST_MOCK_TOKEN }\n    require_delegation: true",
+      ),
+    );
+    const missing = captureIO({ GZ_TEST_MOCK_TOKEN: "x" });
+    expect(await main(["run", "--policy", policy, "--server", "mock"], missing)).toBe(1);
+    expect(missing.err()).toMatch(/require_delegation: true but no --delegation-root-key/);
+
+    await writeFile(join(dir, "bad.pub"), "not a key");
+    const bad = captureIO({ GZ_TEST_MOCK_TOKEN: "x" });
+    expect(await main(["run", "--policy", policy, "--server", "mock", "--delegation-root-key", join(dir, "bad.pub")], bad)).toBe(1);
+    expect(bad.err()).toMatch(/--delegation-root-key: .*not a valid PEM/);
+    expect(bad.out()).toBe("");
+  });
+});

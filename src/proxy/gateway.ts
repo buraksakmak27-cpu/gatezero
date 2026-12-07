@@ -1,7 +1,8 @@
 /**
  * GateZero MCP gateway: the `tools/call` enforcement pipeline.
  *
- *   requestId -> redact args -> evaluatePolicy -> audit "decision" (or DENY)
+ *   requestId -> redact args -> [delegation chain check] -> evaluatePolicy
+ *     -> audit "decision" (or DENY)
  *     deny             -> isError result, downstream never called
  *     allow            -> downstream -> scrub -> audit "execution_result"
  *     require_approval -> approval request -> audit "approval_requested"
@@ -9,6 +10,13 @@
  *                                 -> approved: consume (bound to tool+args+TTL)
  *                                    -> audit "approval_granted" -> downstream
  *                                    -> scrub -> audit "execution_result"
+ *
+ * Delegation (v0.2): if the server has `require_delegation: true` or the call
+ * carries `_meta.gatezero.delegation`, the chain must verify against the
+ * trusted root keys (else DENY, audited). A valid chain only identifies who
+ * is acting (rootPrincipal becomes the policy userId, the chain path is
+ * audited); it never overrides a policy deny or skips an approval. It is
+ * re-verified after a human approval, since it may expire during the wait.
  *
  * Fail-closed: any audit write failure or unexpected error returns an
  * isError result and the call is never forwarded.
@@ -27,6 +35,8 @@ import type { AuditEvent } from "../audit/entry.js";
 import { createRedactor, type RedactionConfig } from "../audit/redactor.js";
 import type { ApprovalStore } from "../approval/store.js";
 import type { ResolvedSecrets } from "../config/secrets.js";
+import type { PublicVerificationKey } from "../audit/signing.js";
+import { verifyDelegationChain } from "../delegation/verifier.js";
 import { evaluatePolicy, type PolicyDecision } from "../policy/evaluator.js";
 import type { LoadedPolicy } from "../policy/loader.js";
 import type { DownstreamTools } from "./downstream.js";
@@ -58,7 +68,22 @@ export interface GatewayOptions {
    * timeout on progress from giving up on long approvals.
    */
   readonly approvalProgressIntervalMs?: number;
+  /** Trusted root keys for delegation chains. Without keys, any delegated or delegation-required call is denied. */
+  readonly delegation?: DelegationOptions;
 }
+
+export interface DelegationOptions {
+  readonly trustedRootKeys: readonly PublicVerificationKey[];
+  /** Tolerated clock skew for token `issuedAt` (default 0). */
+  readonly clockToleranceMs?: number;
+}
+
+/** Verified delegation summary recorded in audit entries. */
+type DelegationSummary = NonNullable<AuditEvent["delegation"]>;
+
+type DelegationCheck =
+  | { readonly ok: true; readonly summary: DelegationSummary | undefined }
+  | { readonly ok: false; readonly reason: string };
 
 /** Sends one MCP `notifications/progress` for the current request. */
 export type ProgressReporter = (progress: number, message: string) => Promise<void>;
@@ -69,6 +94,11 @@ export interface CallContext {
   readonly userId?: string | undefined;
   /** Present only when the client sent `_meta.progressToken`. */
   readonly reportProgress?: ProgressReporter | undefined;
+  /**
+   * Raw delegation chain from `_meta.gatezero.delegation` (unverified).
+   * `undefined` = the call carried none.
+   */
+  readonly delegation?: unknown;
 }
 
 export const DEFAULT_APPROVAL_PROGRESS_INTERVAL_MS = 10_000;
@@ -124,14 +154,41 @@ export class Gateway {
 
     try {
       redactedArgs = this.#redact(args);
+
+      // Delegation first: who is acting, and may they act on this tool at all?
+      const delegation = this.#checkDelegation(tool, ctx.delegation);
+      if (!delegation.ok) {
+        await this.#audit({
+          ...base,
+          eventType: "decision",
+          policyHash: this.#o.loaded.policyHash,
+          effect: "deny",
+          matchedRuleId: null,
+          reason: delegation.reason,
+          arguments: redactedArgs,
+        });
+        return deniedResult(`GateZero denied this tool call: ${delegation.reason}. requestId: ${requestId}`);
+      }
+      const summary = delegation.summary;
+      const effectiveCtx: CallContext = summary !== undefined ? { ...ctx, userId: summary.rootPrincipal } : ctx;
+      const auditBase = {
+        ...base,
+        userId: clip(effectiveCtx.userId),
+        ...(summary !== undefined ? { delegation: summary } : {}),
+      };
+
       const decision = evaluatePolicy(
         this.#o.loaded,
         { server: this.#o.serverId, tool, arguments: args },
-        { timestamp: this.#now().toISOString(), ...(ctx.agentId ? { agentId: ctx.agentId } : {}), ...(ctx.userId ? { userId: ctx.userId } : {}) },
+        {
+          timestamp: this.#now().toISOString(),
+          ...(effectiveCtx.agentId ? { agentId: effectiveCtx.agentId } : {}),
+          ...(effectiveCtx.userId ? { userId: effectiveCtx.userId } : {}),
+        },
       );
       const audit = (eventType: AuditEvent["eventType"], reason: string): Promise<void> =>
         this.#audit({
-          ...base,
+          ...auditBase,
           eventType,
           policyHash: decision.policyHash,
           effect: decision.effect,
@@ -143,7 +200,7 @@ export class Gateway {
 
       // Audit BEFORE acting. No audit, no action.
       await audit("decision", decision.reason);
-      return await this.#enforce(decision, tool, args, redactedArgs, audit, ctx, requestId);
+      return await this.#enforce(decision, tool, args, redactedArgs, audit, effectiveCtx, requestId);
     } catch (err: unknown) {
       if (err instanceof AuditUnavailable) {
         this.#log(`audit write failed for request ${requestId}; call denied (fail-closed)`);
@@ -222,6 +279,14 @@ export class Gateway {
               return deniedResult(`GateZero denied this tool call: approval invalid (${consumed.code}).`);
             }
             const approver = consumed.approval.decision?.approverId ?? "unknown";
+            // The chain may have expired while the human was deciding.
+            if (ctx.delegation !== undefined) {
+              const recheck = this.#checkDelegation(tool, ctx.delegation);
+              if (!recheck.ok) {
+                await audit("approval_expired", `Approved by ${approver} (approvalId=${approvalId}), but ${recheck.reason}`);
+                return deniedResult(`GateZero denied this tool call: ${recheck.reason} (after approval ${approvalId}).`);
+              }
+            }
             await audit("approval_granted", `Approved by ${approver} (approvalId=${approvalId})`);
             return this.#forward(tool, args, audit, ctx);
           }
@@ -265,6 +330,30 @@ export class Gateway {
     return result;
   }
 
+  /** Verify the call's delegation chain if present or required. Never throws. */
+  #checkDelegation(tool: string, chain: unknown): DelegationCheck {
+    const servers = this.#o.loaded.policy.servers;
+    const required = Object.hasOwn(servers, this.#o.serverId) && servers[this.#o.serverId]?.require_delegation === true;
+    if (chain === undefined) {
+      return required
+        ? { ok: false, reason: `Delegation required: server "${this.#o.serverId}" only accepts calls with a delegation chain (fail-closed)` }
+        : { ok: true, summary: undefined };
+    }
+    const keys = this.#o.delegation?.trustedRootKeys ?? [];
+    if (keys.length === 0) return { ok: false, reason: "Delegation rejected: no trusted delegation root keys are configured (fail-closed)" };
+    const result = verifyDelegationChain(chain, {
+      trustedRootKeys: keys,
+      server: this.#o.serverId,
+      tool,
+      now: this.#now(),
+      ...(this.#o.delegation?.clockToleranceMs !== undefined ? { clockToleranceMs: this.#o.delegation.clockToleranceMs } : {}),
+    });
+    if (!result.ok) {
+      return { ok: false, reason: `Delegation rejected (${result.code} at token ${result.failedIndex}): ${result.reason.slice(0, 300)}` };
+    }
+    return { ok: true, summary: { rootPrincipal: result.rootPrincipal, depth: result.depth, chainPath: [...result.chainPath] } };
+  }
+
   /**
    * While waiting for a human, periodically tell the client we are alive.
    * Returns a stop function; the interval never outlives the wait.
@@ -302,12 +391,26 @@ export class Gateway {
   }
 }
 
+/**
+ * Read `_meta.gatezero.delegation` without trusting its shape. Anything
+ * present under that key (even malformed) counts as "a chain was supplied"
+ * and is then verified, so garbage is denied rather than ignored.
+ */
+export function delegationFromMeta(meta: unknown): { readonly present: boolean; readonly chain: unknown } {
+  if (typeof meta !== "object" || meta === null || !Object.hasOwn(meta, "gatezero")) return { present: false, chain: undefined };
+  const gz: unknown = (meta as Record<string, unknown>).gatezero;
+  if (typeof gz !== "object" || gz === null) return { present: true, chain: gz };
+  if (!Object.hasOwn(gz, "delegation")) return { present: false, chain: undefined };
+  return { present: true, chain: (gz as Record<string, unknown>).delegation };
+}
+
 /** Wrap a Gateway in an MCP server exposing only `tools` (list + call). */
 export function createGatewayServer(gateway: Gateway, info = { name: "gatezero", version: "0.1.0" }): Server {
   const server = new Server(info, { capabilities: { tools: {} } });
   server.setRequestHandler(ListToolsRequestSchema, (request, extra) => gateway.listTools(request.params, extra.signal));
   server.setRequestHandler(CallToolRequestSchema, (request, extra) => {
     const progressToken = request.params._meta?.progressToken;
+    const delegation = delegationFromMeta(request.params._meta);
     const reportProgress: ProgressReporter | undefined =
       progressToken === undefined
         ? undefined
@@ -317,6 +420,7 @@ export function createGatewayServer(gateway: Gateway, info = { name: "gatezero",
       signal: extra.signal,
       agentId: server.getClientVersion()?.name,
       reportProgress,
+      ...(delegation.present ? { delegation: delegation.chain } : {}),
     });
   });
   return server;

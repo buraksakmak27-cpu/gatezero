@@ -1,7 +1,8 @@
 /**
  * GateZero MCP gateway: the `tools/call` enforcement pipeline.
  *
- *   requestId -> redact args -> [delegation chain check] -> evaluatePolicy
+ *   requestId -> redact args -> circuit breaker / kill-switch (or DENY)
+ *     -> [delegation chain check] -> evaluatePolicy -> breaker.recordDecision
  *     -> audit "decision" (or DENY)
  *     deny             -> isError result, downstream never called
  *     allow            -> downstream -> scrub -> audit "execution_result"
@@ -37,6 +38,7 @@ import type { ApprovalStore } from "../approval/store.js";
 import type { ResolvedSecrets } from "../config/secrets.js";
 import type { PublicVerificationKey } from "../audit/signing.js";
 import { verifyDelegationChain } from "../delegation/verifier.js";
+import { CircuitBreaker, type BreakerEvent } from "../limits/breaker.js";
 import { evaluatePolicy, type PolicyDecision } from "../policy/evaluator.js";
 import type { LoadedPolicy } from "../policy/loader.js";
 import type { DownstreamTools } from "./downstream.js";
@@ -70,6 +72,12 @@ export interface GatewayOptions {
   readonly approvalProgressIntervalMs?: number;
   /** Trusted root keys for delegation chains. Without keys, any delegated or delegation-required call is denied. */
   readonly delegation?: DelegationOptions;
+  /**
+   * Circuit breaker / kill-switch. Defaults to one built from the policy's
+   * `limits`, so limits are always enforced. Pass one to share it with the
+   * approval server's kill-switch endpoints.
+   */
+  readonly breaker?: CircuitBreaker;
 }
 
 export interface DelegationOptions {
@@ -124,8 +132,12 @@ export class Gateway {
   readonly #now: () => Date;
   readonly #log: (message: string) => void;
 
+  readonly #breaker: CircuitBreaker;
+
   constructor(options: GatewayOptions) {
     this.#o = options;
+    this.#breaker = options.breaker ?? new CircuitBreaker(options.loaded.policy.limits ?? {});
+    this.#breaker.subscribe((event) => this.#onBreakerEvent(event));
     this.#redact = createRedactor(options.redaction);
     this.#scrub = createResponseScrubber(options.secrets, options.redaction.detectors);
     this.#now = options.now ?? (() => new Date());
@@ -155,9 +167,29 @@ export class Gateway {
     try {
       redactedArgs = this.#redact(args);
 
-      // Delegation first: who is acting, and may they act on this tool at all?
+      // Circuit breaker / kill-switch: before anything else happens.
+      const gate = this.#breaker.check(tool);
+      if (!gate.allowed) {
+        const retry = gate.retryAfterSeconds !== undefined ? ` Retry after ${gate.retryAfterSeconds}s.` : "";
+        await this.#audit({
+          ...base,
+          eventType: "circuit_breaker",
+          policyHash: this.#o.loaded.policyHash,
+          effect: "deny",
+          matchedRuleId: null,
+          reason: `${gate.code}: ${gate.reason}`,
+          arguments: redactedArgs,
+        });
+        return deniedResult(`GateZero denied this tool call (${gate.code}): ${gate.reason}.${retry} requestId: ${requestId}`);
+      }
+
+      // NOTE: from check() to recordDecision() everything is synchronous, so
+      // concurrent calls cannot both slip under a limit.
+
+      // Delegation: who is acting, and may they act on this tool at all?
       const delegation = this.#checkDelegation(tool, ctx.delegation);
       if (!delegation.ok) {
+        this.#breaker.recordDecision("deny", tool);
         await this.#audit({
           ...base,
           eventType: "decision",
@@ -186,6 +218,7 @@ export class Gateway {
           ...(effectiveCtx.userId ? { userId: effectiveCtx.userId } : {}),
         },
       );
+      this.#breaker.recordDecision(decision.effect, tool);
       const audit = (eventType: AuditEvent["eventType"], reason: string): Promise<void> =>
         this.#audit({
           ...auditBase,
@@ -266,9 +299,15 @@ export class Gateway {
           stopProgress();
         }
         switch (outcome) {
-          case "denied":
-            await audit("approval_denied", `Approval denied by a human approver (approvalId=${approvalId})`);
-            return deniedResult(`GateZero: a human approver denied this tool call (approvalId: ${approvalId}).`);
+          case "denied": {
+            const deniedBy = this.#o.approvals.get(approvalId)?.decision?.approverId ?? "unknown";
+            await audit("approval_denied", `Approval denied by ${deniedBy} (approvalId=${approvalId})`);
+            return deniedResult(
+              deniedBy.startsWith("system:")
+                ? `GateZero denied this tool call: ${deniedBy} (approvalId: ${approvalId}).`
+                : `GateZero: a human approver denied this tool call (approvalId: ${approvalId}).`,
+            );
+          }
           case "expired":
             await audit("approval_expired", `Approval expired or was cancelled (approvalId=${approvalId})`);
             return deniedResult(`GateZero: approval was not granted in time (approvalId: ${approvalId}).`);
@@ -279,6 +318,12 @@ export class Gateway {
               return deniedResult(`GateZero denied this tool call: approval invalid (${consumed.code}).`);
             }
             const approver = consumed.approval.decision?.approverId ?? "unknown";
+            // The kill-switch may have been pulled while the human was deciding.
+            const frozen = this.#breaker.checkFrozen();
+            if (!frozen.allowed) {
+              await audit("circuit_breaker", `Approved by ${approver} (approvalId=${approvalId}), but ${frozen.code}: ${frozen.reason}`);
+              return deniedResult(`GateZero denied this tool call (${frozen.code}) after approval ${approvalId}: ${frozen.reason}.`);
+            }
             // The chain may have expired while the human was deciding.
             if (ctx.delegation !== undefined) {
               const recheck = this.#checkDelegation(tool, ctx.delegation);
@@ -328,6 +373,42 @@ export class Gateway {
     // If the outcome cannot be audited, the agent does not receive it.
     await audit("execution_result", auditReason);
     return result;
+  }
+
+  /** The breaker used by this gateway (shared with the kill-switch API). */
+  get breaker(): CircuitBreaker {
+    return this.#breaker;
+  }
+
+  /**
+   * Audit breaker trips/resets, and on a trip deny every pending approval
+   * (frozen means frozen). Deferred by a microtask so the decision that
+   * caused an automatic trip is logged first.
+   */
+  #onBreakerEvent(event: BreakerEvent): void {
+    queueMicrotask(() => {
+      if (event.type === "tripped") {
+        for (const pending of this.#o.approvals.listPending()) {
+          this.#o.approvals.decide(pending.approvalId, {
+            decision: "deny",
+            approverId: "system:kill-switch",
+            comment: `Breaker tripped: ${event.reason}`.slice(0, 1000),
+          });
+        }
+      }
+      const kind = event.manual ? "Kill-switch" : "Circuit breaker";
+      this.#audit({
+        eventType: "circuit_breaker",
+        requestId: randomUUID(),
+        server: this.#o.serverId,
+        tool: "",
+        policyHash: this.#o.loaded.policyHash,
+        ...(event.type === "tripped" ? { effect: "deny" as const } : {}),
+        matchedRuleId: null,
+        reason: `${kind} ${event.type} by ${event.actor}: ${event.reason}`.slice(0, 2000),
+        arguments: {},
+      }).catch(() => this.#log(`could not audit breaker event (${event.type})`));
+    });
   }
 
   /** Verify the call's delegation chain if present or required. Never throws. */

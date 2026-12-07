@@ -17,6 +17,10 @@ rejected, even if it makes a feature easier to build.
   `catch { return allow }`.
 - Unknown tools, unknown servers, and unmatched rules resolve to the policy's
   `default` decision, which must be `deny` unless explicitly configured otherwise.
+- `gatezero learn` is observe-only by default: it proxies `tools/list` and DENIES every
+  `tools/call`. Forwarding calls requires the explicit, development-only `--passthrough`
+  flag (with a warning banner). Learn mode is never reachable from `gatezero run` and
+  must never become a fallback for it.
 - Every code path that returns a decision must be exhaustive (use `never` checks on
   discriminated unions); the absence of a decision is a deny.
 
@@ -66,6 +70,8 @@ rejected, even if it makes a feature easier to build.
   - `src/config/`   — schemas & secret handling
   - `src/utils/`    — shared primitives (canonical JSON + SHA-256 used by audit and approval hashing)
   - `src/delegation/` — Ed25519 delegation chains: token issuance, scope attenuation, chain verifier
+  - `src/limits/`   — blast-radius circuit breaker, rate limits & global kill-switch
+  - `src/learn/`    — `gatezero learn` policy generator (records tool names only, never argument values)
 - Unit tests with **Vitest** for every module; security-relevant behavior (fail-closed
   paths, hash-chain verification, approval mismatch/expiry, redaction) must have
   explicit tests in `tests/`.

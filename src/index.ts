@@ -6,4 +6,6 @@ export * from "./approval/index.js";
 export * from "./config/index.js";
 export * from "./proxy/index.js";
 export * from "./delegation/index.js";
+export * from "./limits/index.js";
+export * from "./learn/index.js";
 export { main, VERSION, type CliIO } from "./cli.js";

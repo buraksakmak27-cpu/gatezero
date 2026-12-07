@@ -11,6 +11,9 @@
  * Endpoints:
  *   GET  /approvals/pending
  *   POST /approvals/:id/decide   { decision: "approve"|"deny", approverId, comment? }
+ *   GET  /kill-switch            breaker status              (when `killSwitch` is given)
+ *   POST /kill-switch/trip       { reason, actor }  -> freeze every agent call
+ *   POST /kill-switch/reset      { actor }          -> clear kill-switch / tripped breaker
  *
  * Optional `onRequestCreated` hook (e.g. Slack/Discord webhook). Hook
  * failures never crash the server; with `notifyFailurePolicy: "deny"` the
@@ -22,6 +25,14 @@ import type { AddressInfo } from "node:net";
 import { z } from "zod";
 import { APPROVAL_ID_PATTERN, type ApprovalStore, type ApprovalView } from "./store.js";
 import { assertSafeWebhookUrl, postJsonWebhook } from "./webhook.js";
+import type { BreakerStatus } from "../limits/breaker.js";
+
+/** The kill-switch controls the HTTP API needs (implemented by CircuitBreaker). */
+export interface KillSwitchControl {
+  status(): BreakerStatus;
+  trip(reason: string, actor: string): BreakerStatus;
+  reset(actor: string): BreakerStatus;
+}
 
 export const MIN_TOKEN_LENGTH = 32;
 const MAX_BODY_BYTES = 16 * 1024;
@@ -44,6 +55,8 @@ export interface ApprovalServerOptions {
   readonly notifyTimeoutMs?: number;
   /** Observability hook for notification failures (message only, no payload). */
   readonly onNotifyError?: (approvalId: string, error: unknown) => void;
+  /** Exposes the /kill-switch endpoints (404 without it). */
+  readonly killSwitch?: KillSwitchControl;
 }
 
 export interface ApprovalServer {
@@ -74,6 +87,15 @@ const DecideBodySchema = z.strictObject({
   decision: z.enum(["approve", "deny"]),
   approverId: z.string().min(1).max(128),
   comment: z.string().max(1000).optional(),
+});
+
+const TripBodySchema = z.strictObject({
+  reason: z.string().min(1).max(500),
+  actor: z.string().min(1).max(128),
+});
+
+const ResetBodySchema = z.strictObject({
+  actor: z.string().min(1).max(128),
 });
 
 class HttpError extends Error {
@@ -160,6 +182,36 @@ export async function startApprovalServer(options: ApprovalServerOptions): Promi
       if (req.method !== "GET") throw new HttpError(405, "Method not allowed");
       send(res, 200, { approvals: store.listPending().map(presentApproval) });
       return;
+    }
+
+    const killSwitch = options.killSwitch;
+    if (killSwitch !== undefined && (path === "/kill-switch" || path.startsWith("/kill-switch/"))) {
+      if (path === "/kill-switch") {
+        if (req.method !== "GET") throw new HttpError(405, "Method not allowed");
+        send(res, 200, { killSwitch: killSwitch.status() });
+        return;
+      }
+      if (path === "/kill-switch/trip" || path === "/kill-switch/reset") {
+        if (req.method !== "POST") throw new HttpError(405, "Method not allowed");
+        const body = await readJsonBody(req);
+        if (path === "/kill-switch/trip") {
+          const parsed = TripBodySchema.safeParse(body);
+          if (!parsed.success) {
+            send(res, 400, { error: "Invalid kill-switch body", issues: parsed.error.issues.map((i) => i.message) });
+            return;
+          }
+          send(res, 200, { killSwitch: killSwitch.trip(parsed.data.reason, parsed.data.actor) });
+          return;
+        }
+        const parsed = ResetBodySchema.safeParse(body);
+        if (!parsed.success) {
+          send(res, 400, { error: "Invalid kill-switch body", issues: parsed.error.issues.map((i) => i.message) });
+          return;
+        }
+        send(res, 200, { killSwitch: killSwitch.reset(parsed.data.actor) });
+        return;
+      }
+      throw new HttpError(404, "Not found");
     }
 
     const match = DECIDE_ROUTE.exec(path);

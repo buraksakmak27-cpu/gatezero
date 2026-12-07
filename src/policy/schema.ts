@@ -226,6 +226,34 @@ export const AuditConfigSchema = z.strictObject({
 
 export type AuditConfig = z.infer<typeof AuditConfigSchema>;
 
+/** Upper bound on any count limit (bounds the breaker's sliding-window memory). */
+export const MAX_LIMIT_COUNT = 100_000;
+
+export const ToolLimitSchema = z.strictObject({
+  /** Tool-name globs sharing this budget. */
+  tools: z.array(ToolPatternSchema).min(1).max(256),
+  max_calls: z.number().int().positive().max(MAX_LIMIT_COUNT),
+  window_seconds: z.number().int().positive().max(7 * 24 * 3600),
+});
+
+/**
+ * Blast-radius limits for the gateway (circuit breaker).
+ * - max_calls_per_minute: sliding 60 s window over all tool calls.
+ * - max_consecutive_denies: trips the breaker (every call denied) after N denies in a row.
+ * - tool_limits: per-tool-group budgets, e.g. 10 writes per hour.
+ * - cooldown_seconds: auto-reset of a tripped breaker; omitted or 0 = stays
+ *   tripped until a human resets it (fail-closed).
+ */
+export const LimitsSchema = z.strictObject({
+  max_calls_per_minute: z.number().int().positive().max(MAX_LIMIT_COUNT).optional(),
+  max_consecutive_denies: z.number().int().positive().max(MAX_LIMIT_COUNT).optional(),
+  tool_limits: z.array(ToolLimitSchema).max(64).optional(),
+  cooldown_seconds: z.number().int().min(0).max(30 * 24 * 3600).optional(),
+});
+
+export type Limits = z.infer<typeof LimitsSchema>;
+export type ToolLimit = z.infer<typeof ToolLimitSchema>;
+
 // ---------------------------------------------------------------------------
 // Policy document
 // ---------------------------------------------------------------------------
@@ -240,6 +268,7 @@ export const PolicySchema = z
     servers: z.record(ServerIdSchema, ServerSchema),
     rules: z.array(RuleSchema).max(1000),
     audit: AuditConfigSchema.optional(),
+    limits: LimitsSchema.optional(),
   })
   .superRefine((policy, ctx) => {
     const seen = new Set<string>();

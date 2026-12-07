@@ -23,12 +23,17 @@
  *                [--ttl <seconds> | --expires-at <iso>] [--max-depth <n>] [--out <chain.json>]
  *   gatezero token verify --chain <chain.json> --delegation-root-key <root.pub>...
  *                --server <id> --tool <name>
+ *   gatezero kill-switch status --url <url> [--token-env <ENV>]
+ *   gatezero kill-switch trip --reason <text> --actor <name> --url <url> [--token-env <ENV>]
+ *   gatezero kill-switch reset --actor <name> --url <url> [--token-env <ENV>]
+ *   gatezero learn --server <serverId> --out <policy.yaml> [--force] [--passthrough]
+ *                [--credential-env <ENV>]... -- <command> [args...]
  *   gatezero approve list --url <url> [--token-env <ENV>]
  *   gatezero approve decide <id> (--allow | --deny) --approver <name> --url <url>
  *                [--token-env <ENV>] [--comment <text>]
  *
- * `run` speaks MCP over stdio: stdout carries ONLY JSON-RPC frames; every
- * human-readable message goes to stderr.
+ * `run` and `learn` speak MCP over stdio: stdout carries ONLY JSON-RPC
+ * frames; every human-readable message goes to stderr.
  */
 import { realpathSync } from "node:fs";
 import { chmod, mkdir, open, readFile, stat, writeFile } from "node:fs/promises";
@@ -55,6 +60,9 @@ import {
 } from "./audit/signing.js";
 import { createRootDelegation, DelegationError, delegateToken, type DelegationToken } from "./delegation/token.js";
 import { verifyDelegationChain } from "./delegation/verifier.js";
+import { generateDraftPolicy } from "./learn/generator.js";
+import { startLearnSession } from "./learn/session.js";
+import { CircuitBreaker } from "./limits/breaker.js";
 import { verifyAuditLines, verifyAuditLog, type VerifyOptions } from "./audit/verifier.js";
 import { resolveServerCredentials, SecretResolutionError } from "./config/secrets.js";
 import { loadPolicyFromFile } from "./policy/loader.js";
@@ -97,6 +105,11 @@ Usage:
                [--ttl <seconds> | --expires-at <iso>] [--max-depth <n>] [--out <chain.json>]
   gatezero token verify --chain <chain.json> --delegation-root-key <root.pub>...
                --server <id> --tool <name>
+  gatezero kill-switch status --url <url> [--token-env <ENV>]
+  gatezero kill-switch trip --reason <text> --actor <name> --url <url> [--token-env <ENV>]
+  gatezero kill-switch reset --actor <name> --url <url> [--token-env <ENV>]
+  gatezero learn --server <serverId> --out <policy.yaml> [--force] [--passthrough]
+               [--credential-env <ENV>]... -- <command> [args...]
   gatezero approve list --url <url> [--token-env <ENV>]
   gatezero approve decide <id> (--allow | --deny) --approver <name> --url <url>
                [--token-env <ENV>] [--comment <text>]
@@ -291,6 +304,8 @@ async function runCommand(args: readonly string[], io: CliIO): Promise<number> {
   // 5. Approval server (+ optional notifiers). With any notifier configured,
   //    a failed notification denies the request (fail-closed).
   const approvals = new ApprovalStore();
+  // Circuit breaker / kill-switch, shared by the gateway and the /kill-switch API.
+  const breaker = new CircuitBreaker(policy.limits ?? {});
   type Notifier = (approval: ApprovalView, signal: AbortSignal) => Promise<void>;
   const notifiers: Notifier[] = [];
   let approvalServer: ApprovalServer | undefined;
@@ -325,6 +340,7 @@ async function runCommand(args: readonly string[], io: CliIO): Promise<number> {
       store: approvals,
       token,
       port,
+      killSwitch: breaker,
       ...(onRequestCreated !== undefined ? { onRequestCreated, notifyFailurePolicy: "deny" as const } : {}),
       onNotifyError: (id, err) => log(`approval notification failed for ${id}: ${errorMessage(err)}`),
     });
@@ -350,12 +366,35 @@ async function runCommand(args: readonly string[], io: CliIO): Promise<number> {
   // 7. Gateway over stdio
   if (rootKeys.length > 0) log(`delegation root keys trusted: ${rootKeys.map((k) => k.keyId).join(", ")}`);
   const gateway = new Gateway({
-    delegation: { trustedRootKeys: rootKeys }, loaded, serverId, audit, approvals, downstream, redaction, secrets, log });
+    loaded,
+    serverId,
+    audit,
+    approvals,
+    downstream,
+    redaction,
+    secrets,
+    log,
+    breaker,
+    delegation: { trustedRootKeys: rootKeys },
+  });
   const mcpServer = createGatewayServer(gateway);
 
   log(`GateZero ${VERSION} | policy ${policy.name} (sha256 ${loaded.policyHash.slice(0, 16)}...) | server ${serverId}`);
   log(`audit log: ${audit.path} (resuming at seq ${audit.seq})`);
   log(`approval server: ${approvalApi.url}`);
+  const limits = policy.limits;
+  log(
+    limits === undefined
+      ? "limits: none configured (kill-switch still available)"
+      : `limits: ${[
+          limits.max_calls_per_minute !== undefined ? `${limits.max_calls_per_minute}/min` : null,
+          limits.max_consecutive_denies !== undefined ? `trip after ${limits.max_consecutive_denies} consecutive denies` : null,
+          limits.tool_limits !== undefined ? `${limits.tool_limits.length} tool limit(s)` : null,
+          limits.cooldown_seconds ? `cooldown ${limits.cooldown_seconds}s` : "manual reset",
+        ]
+          .filter((x) => x !== null)
+          .join(", ")}`,
+  );
   if (tokenEnv === undefined) {
     log(`ephemeral approval token (valid until exit): ${token}`);
     log(`  in another terminal:  export ${DEFAULT_TOKEN_ENV}=<token above>`);
@@ -760,6 +799,164 @@ async function tokenCommand(args: readonly string[], io: CliIO): Promise<number>
 }
 
 // ---------------------------------------------------------------------------
+// kill-switch
+// ---------------------------------------------------------------------------
+
+interface PresentedBreakerStatus {
+  tripped: boolean;
+  manualKillSwitch: boolean;
+  reason: string | null;
+  trippedAt: string | null;
+  actor: string | null;
+  consecutiveDenies: number;
+  autoResetAt: string | null;
+}
+
+function describeBreaker(status: PresentedBreakerStatus): string {
+  const state = !status.tripped ? "OPEN FOR TRAFFIC (not tripped)" : status.manualKillSwitch ? "KILL-SWITCH ACTIVE: all calls blocked" : "CIRCUIT BREAKER TRIPPED: all calls blocked";
+  return [
+    `state:              ${state}`,
+    ...(status.tripped
+      ? [
+          `reason:             ${status.reason ?? "-"}`,
+          `tripped at:         ${status.trippedAt ?? "-"} by ${status.actor ?? "-"}`,
+          `auto reset:         ${status.autoResetAt ?? "never (manual reset required)"}`,
+        ]
+      : []),
+    `consecutive denies: ${status.consecutiveDenies}`,
+    "",
+  ].join("\n");
+}
+
+async function killSwitchCommand(args: readonly string[], io: CliIO): Promise<number> {
+  const [action, ...rest] = args;
+  const { values } = parse(rest, {
+    url: { type: "string" },
+    "token-env": { type: "string" },
+    reason: { type: "string" },
+    actor: { type: "string" },
+  });
+  const base = required(values.url, "--url").replace(/\/+$/, "");
+  let path: string;
+  let init: RequestInit = {};
+  switch (action) {
+    case "status":
+      path = "/kill-switch";
+      break;
+    case "trip":
+      path = "/kill-switch/trip";
+      init = { method: "POST", body: JSON.stringify({ reason: required(values.reason, "--reason"), actor: required(values.actor, "--actor") }) };
+      break;
+    case "reset":
+      path = "/kill-switch/reset";
+      init = { method: "POST", body: JSON.stringify({ actor: required(values.actor, "--actor") }) };
+      break;
+    default:
+      throw new UsageError(`Unknown kill-switch action: ${action ?? "(none)"} (expected status, trip or reset)`);
+  }
+  const token = readToken(io, values["token-env"] ?? DEFAULT_TOKEN_ENV);
+  const { status, body } = await callApprovalApi(`${base}${path}`, token, init);
+  if (status !== 200) {
+    io.stderr.write(`error: ${apiError(status, body)}\n`);
+    return 1;
+  }
+  const breakerStatus = (body as { killSwitch: PresentedBreakerStatus }).killSwitch;
+  const headline = action === "trip" ? "Kill-switch TRIPPED: every agent call is now denied.\n" : action === "reset" ? "Kill-switch reset: calls are evaluated by policy again.\n" : "";
+  io.stdout.write(headline + describeBreaker(breakerStatus));
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// learn
+// ---------------------------------------------------------------------------
+
+async function learnCommand(args: readonly string[], io: CliIO): Promise<number> {
+  const { values, positionals } = parse(
+    args,
+    {
+      server: { type: "string" },
+      out: { type: "string" },
+      force: { type: "boolean" },
+      passthrough: { type: "boolean" },
+      "credential-env": { type: "string", multiple: true },
+    },
+    true,
+  );
+  const passthrough = values.passthrough === true;
+  const serverId = required(values.server, "--server");
+  const out = resolve(required(values.out, "--out"));
+  const [command, ...commandArgs] = positionals;
+  if (command === undefined) throw new UsageError("learn needs the downstream server command after --, e.g. -- npx -y @modelcontextprotocol/server-github");
+  const credentialEnv = values["credential-env"] ?? [];
+  for (const name of credentialEnv) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new UsageError(`Invalid --credential-env name: ${name}`);
+  }
+  const force = values.force === true;
+  const log = (message: string): void => void io.stderr.write(`[gatezero learn] ${message}\n`);
+
+  if (!force && (await exists(out))) {
+    log(`${out} already exists; refusing to overwrite (use --force)`);
+    return 1;
+  }
+
+  let finish: (() => void) | undefined;
+  const stopped = new Promise<void>((resolveStop) => {
+    finish = resolveStop;
+  });
+  const stop = (): void => finish?.();
+
+  let session;
+  try {
+    session = await startLearnSession({ command, args: commandArgs, credentialEnv, parentEnv: io.env, onDownstreamClose: stop, passthrough });
+  } catch (err: unknown) {
+    log(`cannot start: ${errorMessage(err)}`);
+    return 1;
+  }
+
+  if (passthrough) {
+    log("LEARN MODE --passthrough: NO POLICY IS ENFORCED. Every tool call is forwarded. Use only in a safe development environment.");
+  } else {
+    log("learn mode (observe-only): tools/list is proxied, every tools/call is DENIED (names are still recorded). Use --passthrough to forward calls in development.");
+  }
+  log(`recording tool names for server "${serverId}" (argument values are never recorded); stop with Ctrl+C or by closing the client`);
+
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
+  process.stdin.once("end", stop);
+  session.server.onclose = stop;
+  await session.server.connect(new StdioServerTransport());
+  await stopped;
+  process.off("SIGINT", stop);
+  process.off("SIGTERM", stop);
+
+  const observed = session.observed();
+  const calls = session.callCount;
+  await session.close().catch((err: unknown) => log(`error closing downstream: ${errorMessage(err)}`));
+
+  let draft;
+  try {
+    draft = generateDraftPolicy({ serverId, command, args: commandArgs, observedTools: observed, credentialEnv });
+  } catch (err: unknown) {
+    log(`could not generate a valid policy: ${errorMessage(err)}`);
+    return 1;
+  }
+  try {
+    await writeFile(out, draft.yaml, { encoding: "utf8", flag: force ? "w" : "wx" });
+  } catch (err: unknown) {
+    log(`cannot write ${out}: ${errorMessage(err)}`);
+    return 1;
+  }
+  const c = draft.classification;
+  log(`observed ${observed.length} tool(s) across ${calls} call(s); draft policy written to ${out}`);
+  log(`  deny (destructive):         ${c.destructive.length > 0 ? c.destructive.join(", ") : "-"} (+ delete_*/remove_*/drop_*/... patterns)`);
+  log(`  require_approval (writes):  ${c.write.length > 0 ? c.write.join(", ") : "-"}`);
+  log(`  allow (reads):              ${c.read.length > 0 ? c.read.join(", ") : "-"}`);
+  if (c.skipped.length > 0) log(`  skipped (default deny):     ${c.skipped.map((x) => x.name).join(", ")}`);
+  log(`review it, then: gatezero run --policy ${out} --server ${serverId}`);
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
 // approve
 // ---------------------------------------------------------------------------
 
@@ -887,6 +1084,10 @@ export async function main(argv: readonly string[], io: CliIO = defaultIO()): Pr
         return await approveCommand(args, io);
       case "token":
         return await tokenCommand(args, io);
+      case "kill-switch":
+        return await killSwitchCommand(args, io);
+      case "learn":
+        return await learnCommand(args, io);
       case "--version":
       case "version":
         io.stdout.write(`${VERSION}\n`);
@@ -922,7 +1123,8 @@ function isEntryPoint(): boolean {
 
 if (isEntryPoint()) {
   const argv = process.argv.slice(2);
-  if (argv[0] === "run") {
+  const stdio = argv[0] === "run" || argv[0] === "learn";
+  if (stdio) {
     // stdout is reserved for MCP frames: route any stray console output to stderr.
     console.log = console.error;
     console.info = console.error;
@@ -930,7 +1132,7 @@ if (isEntryPoint()) {
   }
   main(argv).then(
     (code) => {
-      if (argv[0] === "run") process.exit(code);
+      if (stdio) process.exit(code);
       process.exitCode = code;
     },
     (err: unknown) => {

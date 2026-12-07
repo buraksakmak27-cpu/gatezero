@@ -16,6 +16,8 @@ export const AUDIT_EVENT_TYPES = [
   "approval_expired",
   "execution_result",
   "gateway_error",
+  /** v0.2: call blocked by the circuit breaker / kill-switch, or a breaker trip/reset. */
+  "circuit_breaker",
 ] as const;
 
 export type AuditEventType = (typeof AUDIT_EVENT_TYPES)[number];

@@ -83,6 +83,7 @@ describe("exportProofBundle", () => {
         approval_expired: 0,
         execution_result: 1,
         gateway_error: 0,
+        circuit_breaker: 0,
       },
       decisionCounts: { allow: 1, deny: 1, require_approval: 1 },
       signatureStatus: "verified",

@@ -476,3 +476,44 @@ describe("gatezero token mint / delegate / verify", () => {
     expect(bad.out()).toBe("");
   });
 });
+
+// ---------------------------------------------------------------------------
+// v0.2: kill-switch CLI
+// ---------------------------------------------------------------------------
+
+describe("gatezero kill-switch status | trip | reset", () => {
+  it("drives the kill-switch API end to end", async () => {
+    const { CircuitBreaker } = await import("../../src/limits/index.js");
+    const breaker = new CircuitBreaker({});
+    const server = await startApprovalServer({ store: new ApprovalStore(), token: TOKEN, killSwitch: breaker });
+    cleanups.push(() => server.close());
+    const env = { GATEZERO_APPROVAL_TOKEN: TOKEN };
+
+    const status = captureIO(env);
+    expect(await main(["kill-switch", "status", "--url", server.url], status)).toBe(0);
+    expect(status.out()).toMatch(/state:\s+OPEN FOR TRAFFIC/);
+
+    const trip = captureIO(env);
+    expect(await main(["kill-switch", "trip", "--reason", "runaway agent", "--actor", "alice", "--url", server.url], trip)).toBe(0);
+    expect(trip.out()).toMatch(/Kill-switch TRIPPED/);
+    expect(trip.out()).toMatch(/reason:\s+runaway agent/);
+    expect(breaker.check("anything")).toMatchObject({ allowed: false, code: "KILL_SWITCH_ACTIVE" });
+
+    const reset = captureIO(env);
+    expect(await main(["kill-switch", "reset", "--actor", "bob", "--url", server.url], reset)).toBe(0);
+    expect(breaker.check("anything")).toEqual({ allowed: true });
+  });
+
+  it("errors: wrong token -> exit 1; missing --reason/--actor or unknown action -> exit 2", async () => {
+    const { CircuitBreaker } = await import("../../src/limits/index.js");
+    const server = await startApprovalServer({ store: new ApprovalStore(), token: TOKEN, killSwitch: new CircuitBreaker({}) });
+    cleanups.push(() => server.close());
+    const wrong = captureIO({ GATEZERO_APPROVAL_TOKEN: "w".repeat(40) });
+    expect(await main(["kill-switch", "status", "--url", server.url], wrong)).toBe(1);
+    expect(wrong.err()).toMatch(/HTTP 401/);
+    const env = { GATEZERO_APPROVAL_TOKEN: TOKEN };
+    expect(await main(["kill-switch", "trip", "--actor", "a", "--url", server.url], captureIO(env))).toBe(2);
+    expect(await main(["kill-switch", "reset", "--url", server.url], captureIO(env))).toBe(2);
+    expect(await main(["kill-switch", "explode", "--url", server.url], captureIO(env))).toBe(2);
+  });
+});

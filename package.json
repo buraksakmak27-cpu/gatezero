@@ -9,6 +9,17 @@
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./verify": {
+      "types": "./dist/verify/index.d.ts",
+      "import": "./dist/verify/index.js"
+    },
+    "./package.json": "./package.json"
+  },
   "bin": {
     "gatezero": "./dist/cli.js"
   },
@@ -20,7 +31,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "demo": "tsx examples/prompt-injection-demo.ts"
+    "demo": "tsx examples/prompt-injection-demo.ts",
+    "demo:network": "tsx examples/trust-network-demo.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

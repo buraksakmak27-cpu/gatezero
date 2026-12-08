@@ -11,3 +11,4 @@ export * from "./learn/index.js";
 export * from "./receipts/index.js";
 export * from "./budget/index.js";
 export { main, VERSION, type CliIO } from "./cli.js";
+export * from "./verify/index.js";

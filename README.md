@@ -32,6 +32,7 @@ GateZero ── circuit breaker / kill-switch ── delegation chain ── pol
 | Deterministic policy engine + starter policies (GitHub, filesystem, Postgres) | `gatezero run`, `gatezero serve` |
 | Ed25519-signed audit logs, signed checkpoints, offline proof bundles | `keygen`, `checkpoint`, `verify-audit`, `export-proof`, `verify-proof` |
 | Portable, signed action receipts for every executed call | `verify-receipt` |
+| Two-sided trust network: counterparties verify agent requests (PoP, revocation, spend mandates) | `import … from "gatezero-core/verify"`, `npm run demo:network` |
 | Hard budget envelopes and delegated spend mandates (integer minor units, two-phase reservation) | `budget:` policy block, `GET /budget`, console readout |
 | Multi-agent delegation chains with strict scope narrowing | `token mint`, `token delegate`, `token verify` |
 | Blast-radius circuit breaker, rate limits, global kill-switch | `kill-switch status / trip / reset` |
@@ -273,6 +274,62 @@ node dist/cli.js verify-receipt --file receipt.json --public-key ./keys/gatezero
 - **Who gets one:** denied calls get no receipt; without a signing key nothing changes.
 - **Not single-use:** a receipt is a statement that a call happened, not something you redeem. Counterparties that care about replay should track `receiptId`.
 
+## Two-Sided Trust Network (`gatezero-core/verify`)
+
+GateZero controls what *your* agents may do. `gatezero-core/verify` lets the **other side** (a merchant, SaaS API or remote MCP server) check an incoming agent request, with no shared secrets and no account at the agent's company. It proves:
+
+- **who initiated it:** company (`issuerDomain`) and human (`rootPrincipal`), through the Ed25519 delegation chain;
+- **that the caller holds the leaf agent's private key:** every request carries a fresh Proof-of-Possession signature over method, full URL, body hash, timestamp and nonce, so a stolen chain is useless on its own;
+- **that nothing is revoked:** the issuer's root key and every token id are checked against the issuer's registry;
+- **that the spend mandate covers the transaction:** every `budget` on the chain must be in the same currency and at least the amount.
+
+**Agent side** (one header per request):
+
+```ts
+const proof = createAgentProofHeader({ issuerDomain: "acme.example", delegationChain, leafPrivateKey, method: "POST", target: "https://api.cloudbank.example/v1/charge", body });
+await fetch(url, { method: "POST", headers: { "X-GateZero-Proof": proof }, body });
+```
+
+**Counterparty side** (3 lines):
+
+```ts
+import { TrustRegistry, createGateZeroVerifier, verifyNodeHttpRequest, rejectUnverified } from "gatezero-core/verify";
+
+const verifier = createGateZeroVerifier({ registry: new TrustRegistry({ discovery: { issuers: ["acme.example"] } }), server: "cloudbank" });
+// in the handler:
+const { result, body } = await verifyNodeHttpRequest(verifier, req, { origin: "https://api.cloudbank.example", tool: "charge", spend: (b) => priceOf(b) });
+if (!result.ok) return rejectUnverified(res, result); // 401 / 403 with a machine-readable code
+// result.identity -> { issuerDomain, rootPrincipal, agent, chainPath, budget, ... }
+```
+
+**Issuer side:** publish `https://<your-domain>/.well-known/gatezero-keys.json` (`createRegistryDocument`), listing active and revoked root keys and `revokedTokenIds`. Counterparties either **pin** the document (offline, for enterprise peering) or **discover** it over HTTPS.
+
+| Check | Failure |
+|---|---|
+| Header present, ≤ 32 KiB, strict schema | 401 `MISSING_PROOF` / `INVALID_PROOF` |
+| Issuer trusted and reachable; root key / tokens not revoked | 401 `UNKNOWN_ISSUER` / `ISSUER_UNAVAILABLE` / `KEY_REVOKED` / `TOKEN_REVOKED` |
+| Chain verifies against the issuer's **active** root keys; scope covers `(server, tool)` | 401 `INVALID_DELEGATION` / 403 `SCOPE_DENIED` |
+| PoP signed by the leaf key; same method, URL, body (constant-time); timestamp within ±60 s | 401 `POP_INVALID_SIGNATURE` / `POP_MISMATCH` / `POP_STALE` |
+| Nonce never seen (bounded, TTL-pruned replay cache) | 401 `REPLAY_DETECTED` |
+| Every spend mandate covers `amountMinor` + `currency` | 403 `SPEND_MANDATE_EXCEEDED` / `SPEND_MANDATE_MISSING` |
+
+Discovery is fail-closed and SSRF-guarded:
+- HTTPS only;
+- redirects are refused;
+- the addresses actually connected to are checked, so private, loopback, link-local and metadata ranges are blocked even after DNS rebinding;
+- documents are capped at 64 KiB, with a timeout;
+- a TTL cache sets the revocation latency (default 300 s);
+- a stale document is never used when a refresh fails.
+
+```bash
+npm run demo:network   # Acme's agent vs CloudBank's API over real local HTTP: 5 requests in ~1.5 s
+```
+
+**Limits:**
+- The verifier checks each request against the mandate. Cumulative totals across requests are the counterparty's own ledger.
+- The replay cache is in memory per process. Run one verifier per service, or share nonce state yourself, if you scale out.
+- The gateway's own `_meta.gatezero.delegation` path (agent → GateZero) still accepts bearer chains; Proof-of-Possession applies to agent → counterparty requests.
+
 ## Spend Mandates & Budget Envelopes
 
 A policy `budget` block puts a hard money envelope around metered tools (see `policies/example-stripe.yaml`):
@@ -350,7 +407,7 @@ Only tool **names** are recorded, never argument values. `--passthrough` forward
 
 ## Security guarantees
 
-All guarantees are enforced in code and covered by the test suite (919 Vitest tests). It includes end-to-end tests that spawn the real CLI against real MCP servers over stdio and Streamable HTTP.
+All guarantees are enforced in code and covered by the test suite (994 Vitest tests). It includes end-to-end tests that spawn the real CLI against real MCP servers over stdio and Streamable HTTP.
 
 | Guarantee | What it means | Where it's tested |
 |---|---|---|
@@ -366,13 +423,13 @@ All guarantees are enforced in code and covered by the test suite (919 Vitest te
 - One downstream MCP server per gateway process. Only `tools/list` and `tools/call` are proxied; resources, prompts and other MCP features are not exposed.
 - Approvals and breaker state are kept in memory. Restarting GateZero drops pending approvals (they are effectively denied) and clears a tripped kill-switch.
 - Anyone holding the approval token can approve, under any `approverId`; Slack approvals carry the Slack user id. There is no per-approver identity or role model yet.
-- `agentId` in the audit log is the MCP client's self-reported name, unless a delegation chain is present. Delegation chains prove who *granted* a scope, not who *presents* it: a stolen chain can be replayed until it expires.
+- `agentId` in the audit log is the MCP client's self-reported name, unless a delegation chain is present. Delegation chains presented to the gateway prove who *granted* a scope, not who *presents* it: a stolen chain can be replayed there until it expires. (Counterparties using `gatezero-core/verify` require Proof-of-Possession.)
 - `gatezero serve` speaks plain HTTP. Terminate TLS in front of it for anything but loopback. All HTTP clients share one Bearer token.
 - Credential scrubbing catches exact values and common encodings, not arbitrary transformations (e.g. reversed or split across outputs).
 - GateZero enforces policy on tool calls. It does not detect prompt injection itself, and it does not sandbox the downstream server.
 
 **v0.3 (planned)**
-- **Proof-of-Possession for delegation chains:** the presenting agent signs each request with its subject key, so a stolen chain is useless.
+- **Proof-of-Possession at the gateway too:** require the `X-GateZero-Proof` envelope (already enforced by `gatezero-core/verify` for counterparties) on `_meta.gatezero.delegation`.
 - **Persistent approval store** (and persistent breaker state) that survives restarts.
 - **npm publish** (`npx gatezero`), plus per-approver tokens/identity.
 
@@ -383,6 +440,7 @@ npm run typecheck   # strict TypeScript, no `any`
 npm test            # Vitest (unit + end-to-end)
 npm run build       # compile to dist/
 npm run demo        # prompt-injection demo
+npm run demo:network  # two-company trust network demo
 ```
 
 Engineering and security invariants for contributors are listed in [`CLAUDE.md`](CLAUDE.md).

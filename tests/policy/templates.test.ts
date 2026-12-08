@@ -82,3 +82,32 @@ describe("example-postgres.yaml behaves as documented", async () => {
     expect(decide(p, "postgres", "query", { sql: ["SELECT 1"] })).toEqual({ effect: "deny", matchedRuleId: null });
   });
 });
+
+describe("example-stripe.yaml behaves as documented", async () => {
+  const p = await load("example-stripe.yaml");
+  const stripe = (tool: string, args: Record<string, unknown> = {}) => decide(p, "stripe", tool, args);
+
+  it("has the documented budget envelope", () => {
+    expect(p.policy.budget).toMatchObject({
+      currency: "USD",
+      max_per_call_minor: 5000,
+      approval_threshold_minor: 1000,
+      window_limit_minor: 20_000,
+      window_seconds: 86_400,
+      cost_extractors: [{ tools: ["create_refund"], arg: "amount", unit: "minor" }],
+    });
+  });
+
+  it.each<[string, PolicyDecision["effect"], string | null]>([
+    ["create_refund", "allow", "allow-refunds-within-budget"],
+    ["list_customers", "allow", "allow-reads"],
+    ["retrieve_balance", "allow", "allow-reads"],
+    ["create_customer", "require_approval", "approve-other-writes"],
+    ["cancel_subscription", "require_approval", "approve-other-writes"],
+    ["delete_customer", "deny", "deny-deletions"],
+    ["delete_account", "deny", "deny-deletions"],
+    ["unknown_tool", "deny", null],
+  ])("%s -> %s", (tool, effect, rule) => {
+    expect(stripe(tool)).toEqual({ effect, matchedRuleId: rule });
+  });
+});

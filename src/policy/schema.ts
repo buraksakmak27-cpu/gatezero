@@ -363,6 +363,59 @@ export type Limits = z.infer<typeof LimitsSchema>;
 export type ToolLimit = z.infer<typeof ToolLimitSchema>;
 
 // ---------------------------------------------------------------------------
+// Budget (hard spend envelope)
+// ---------------------------------------------------------------------------
+
+/** ISO 4217-style currency code. */
+export const CurrencySchema = z.string().regex(/^[A-Z]{3}$/, "Must be a 3-letter uppercase currency code (e.g. USD)");
+
+/** Money is ALWAYS an integer number of minor units (e.g. cents). Never floats. */
+export const MinorAmountSchema = z.number().refine(Number.isSafeInteger, "Must be a safe integer (minor units)").refine((n) => n >= 0, "Must not be negative");
+const PositiveMinorSchema = MinorAmountSchema.refine((n) => n > 0, "Must be greater than 0");
+
+/**
+ * How a metered tool's cost is determined (first matching extractor wins):
+ * - `{ tools, arg, unit }`: read the amount from an argument (dot path).
+ *   `unit: minor` = integer minor units; `unit: major` = a decimal with at most
+ *   2 fraction digits (e.g. "12.50" -> 1250), parsed exactly, never via floats.
+ * - `{ tools, fixed_cost_minor }`: a known per-call cost.
+ */
+export const CostExtractorSchema = z.union([
+  z.strictObject({
+    tools: z.array(ToolPatternSchema).min(1).max(256),
+    arg: ArgPathSchema,
+    unit: z.enum(["minor", "major"]),
+  }),
+  z.strictObject({
+    tools: z.array(ToolPatternSchema).min(1).max(256),
+    fixed_cost_minor: MinorAmountSchema,
+  }),
+]);
+
+export const BudgetSchema = z
+  .strictObject({
+    currency: CurrencySchema,
+    /** Hard ceiling for one call: anything above is DENIED. */
+    max_per_call_minor: PositiveMinorSchema,
+    /** Metered calls costing MORE than this need a human approval (even if a rule allows them). */
+    approval_threshold_minor: MinorAmountSchema.optional(),
+    /** TTL of approvals created by the threshold escalation. */
+    approval_ttl_seconds: z.number().int().min(1).max(3600).default(300),
+    /** Total spend cap within the sliding window. */
+    window_limit_minor: PositiveMinorSchema,
+    window_seconds: z.number().int().positive().max(366 * 24 * 3600),
+    cost_extractors: z.array(CostExtractorSchema).min(1).max(256),
+  })
+  .superRefine((b, ctx) => {
+    if (b.approval_threshold_minor !== undefined && b.approval_threshold_minor > b.max_per_call_minor) {
+      ctx.addIssue({ code: "custom", path: ["approval_threshold_minor"], message: "Must be <= max_per_call_minor" });
+    }
+  });
+
+export type Budget = z.infer<typeof BudgetSchema>;
+export type CostExtractor = z.infer<typeof CostExtractorSchema>;
+
+// ---------------------------------------------------------------------------
 // Policy document
 // ---------------------------------------------------------------------------
 
@@ -377,6 +430,7 @@ export const PolicySchema = z
     rules: z.array(RuleSchema).max(1000),
     audit: AuditConfigSchema.optional(),
     limits: LimitsSchema.optional(),
+    budget: BudgetSchema.optional(),
   })
   .superRefine((policy, ctx) => {
     const seen = new Set<string>();

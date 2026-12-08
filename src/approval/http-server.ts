@@ -17,6 +17,7 @@
  *   GET  /kill-switch            breaker status              (when `killSwitch` is given)
  *   POST /kill-switch/trip       { reason, actor }  -> freeze every agent call
  *   POST /kill-switch/reset      { actor }          -> clear kill-switch / tripped breaker
+ *   GET  /budget                 budget envelope status       (when `budget` is given)
  *
  * Optional `onRequestCreated` hook (e.g. Slack/Discord webhook). Hook
  * failures never crash the server; with `notifyFailurePolicy: "deny"` the
@@ -62,6 +63,8 @@ export interface ApprovalServerOptions {
   readonly onNotifyError?: (approvalId: string, error: unknown) => void;
   /** Exposes the /kill-switch endpoints (404 without it). */
   readonly killSwitch?: KillSwitchControl;
+  /** Exposes GET /budget (404 without it), e.g. a BudgetLedger. */
+  readonly budget?: { status(): unknown };
   /** Slack app signing secret: mounts POST /webhooks/slack/interactions (404 without it). */
   readonly slackSigningSecret?: string;
   /** Clock for Slack signature freshness (epoch ms, default Date.now). */
@@ -254,6 +257,12 @@ export async function startApprovalServer(options: ApprovalServerOptions): Promi
     if (path === "/approvals/pending") {
       if (req.method !== "GET") throw new HttpError(405, "Method not allowed");
       send(res, 200, { approvals: store.listPending().map(presentApproval) });
+      return;
+    }
+
+    if (path === "/budget" && options.budget !== undefined) {
+      if (req.method !== "GET") throw new HttpError(405, "Method not allowed");
+      send(res, 200, { budget: options.budget.status() });
       return;
     }
 

@@ -20,6 +20,7 @@ import { randomBytes, sign, verify } from "node:crypto";
 import { z } from "zod";
 import { KEY_ID_PATTERN, SIGNATURE_PATTERN, loadPublicKey, type PublicVerificationKey, type SigningKey } from "../audit/signing.js";
 import { MAX_GLOB_PATTERN_LENGTH } from "../policy/glob.js";
+import { CurrencySchema, MinorAmountSchema } from "../policy/schema.js";
 import { canonicalJson, sha256Hex } from "../utils/canonical.js";
 import { firstUncovered } from "./scope.js";
 
@@ -46,6 +47,18 @@ export const DelegationScopeSchema = z.strictObject({
 
 export type DelegationScope = z.infer<typeof DelegationScopeSchema>;
 
+/**
+ * Spend mandate (integer minor units). Caps what the subject, and everyone it
+ * delegates to, may spend: per call, and in total over the token's lifetime.
+ */
+export const DelegationBudgetSchema = z.strictObject({
+  currency: CurrencySchema,
+  maxPerCallMinor: MinorAmountSchema,
+  maxTotalMinor: MinorAmountSchema,
+});
+
+export type DelegationBudget = z.infer<typeof DelegationBudgetSchema>;
+
 export const DelegationTokenSchema = z.strictObject({
   version: z.literal(1),
   /** Random 128-bit id (32 lowercase hex). */
@@ -59,6 +72,8 @@ export const DelegationTokenSchema = z.strictObject({
   subject: PrincipalSchema,
   subjectPublicKeyPem: z.string().min(1).max(4096),
   scope: DelegationScopeSchema,
+  /** Optional spend mandate (v0.2). Once present in a chain, every descendant must carry a narrower one. */
+  budget: DelegationBudgetSchema.optional(),
   issuedAt: z.string().regex(ISO),
   expiresAt: z.string().regex(ISO),
   /** keyId of the key that signed THIS token (root key, or the parent subject's key). */
@@ -148,6 +163,22 @@ export function checkAttenuation(parent: DelegationToken, child: UnsignedDelegat
   if (server !== null) return { code: "PRIVILEGE_ESCALATION", reason: `server pattern "${server}" is not covered by the parent's scope` };
   const tool = firstUncovered(parent.scope.tools, child.scope.tools);
   if (tool !== null) return { code: "PRIVILEGE_ESCALATION", reason: `tool pattern "${tool}" is not covered by the parent's scope` };
+  return checkBudgetAttenuation(parent.budget, child.budget);
+}
+
+/** A child may add a spend mandate, or narrow its parent's; never drop, widen or re-currency it. */
+function checkBudgetAttenuation(parent: DelegationBudget | undefined, child: DelegationBudget | undefined): AttenuationViolation | null {
+  if (parent === undefined) return null; // adding a cap (or none) is never an escalation
+  if (child === undefined) return { code: "PRIVILEGE_ESCALATION", reason: "the parent carries a spend mandate; a child cannot drop it" };
+  if (child.currency !== parent.currency) {
+    return { code: "PRIVILEGE_ESCALATION", reason: `spend mandate currency ${child.currency} differs from the parent's ${parent.currency}` };
+  }
+  if (child.maxPerCallMinor > parent.maxPerCallMinor) {
+    return { code: "PRIVILEGE_ESCALATION", reason: `maxPerCallMinor ${child.maxPerCallMinor} exceeds the parent's ${parent.maxPerCallMinor}` };
+  }
+  if (child.maxTotalMinor > parent.maxTotalMinor) {
+    return { code: "PRIVILEGE_ESCALATION", reason: `maxTotalMinor ${child.maxTotalMinor} exceeds the parent's ${parent.maxTotalMinor}` };
+  }
   return null;
 }
 
@@ -170,6 +201,8 @@ export interface RootDelegationParams extends GrantTiming {
   readonly scope: DelegationScope;
   /** How many further hops are allowed below the root (0-5). */
   readonly maxDepth: number;
+  /** Optional spend mandate for the whole chain below. */
+  readonly budget?: DelegationBudget;
 }
 
 export interface DelegateParams extends GrantTiming {
@@ -178,6 +211,8 @@ export interface DelegateParams extends GrantTiming {
   readonly scope: DelegationScope;
   /** Defaults to the parent's maxDepth. */
   readonly maxDepth?: number;
+  /** Defaults to the parent's spend mandate (if any). Must not exceed it. */
+  readonly budget?: DelegationBudget;
 }
 
 const newId = (): string => randomBytes(16).toString("hex");
@@ -229,6 +264,7 @@ export function createRootDelegation(rootKey: SigningKey, params: RootDelegation
     subject: parseOrThrow(PrincipalSchema, params.subject, "subject"),
     subjectPublicKeyPem: normalizePublicKey(params.subjectPublicKeyPem),
     scope: parseOrThrow(DelegationScopeSchema, params.scope, "scope"),
+    ...(params.budget !== undefined ? { budget: parseOrThrow(DelegationBudgetSchema, params.budget, "budget") } : {}),
     issuedAt: now.toISOString(),
     expiresAt: expiryFrom(params, now),
     keyId: rootKey.keyId,
@@ -264,6 +300,11 @@ export function delegateToken(parentToken: DelegationToken, issuerKey: SigningKe
     subject: parseOrThrow(PrincipalSchema, params.subject, "subject"),
     subjectPublicKeyPem: normalizePublicKey(params.subjectPublicKeyPem),
     scope: parseOrThrow(DelegationScopeSchema, params.scope, "scope"),
+    ...(params.budget !== undefined
+      ? { budget: parseOrThrow(DelegationBudgetSchema, params.budget, "budget") }
+      : parent.budget !== undefined
+        ? { budget: parent.budget }
+        : {}),
     issuedAt: now.toISOString(),
     expiresAt: expiryFrom(params, now, parent.expiresAt),
     keyId: issuerKey.keyId,

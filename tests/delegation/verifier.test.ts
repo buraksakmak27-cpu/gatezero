@@ -34,6 +34,7 @@ describe("valid chains", () => {
       depth: 1,
       chainPath: ["user:alice", "planner-agent", "coder-agent"],
       effectiveExpiresAt: at(60 + 1800).toISOString(),
+      mandates: [],
     });
   });
 

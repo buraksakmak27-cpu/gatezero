@@ -43,6 +43,13 @@ export interface ApprovalView {
   readonly expiresAt: number;
   readonly decision?: ApprovalDecisionInfo | undefined;
   readonly consumedAt?: number | undefined;
+  /** Cost of a metered call (integer minor units), shown to approvers. */
+  readonly spend?: ApprovalSpend | undefined;
+}
+
+export interface ApprovalSpend {
+  readonly amountMinor: number;
+  readonly currency: string;
 }
 
 /** Full record, including the binding hash (for the gateway and audit). */
@@ -73,6 +80,7 @@ export interface CreateApprovalInput {
   readonly ruleId: string;
   readonly agentId?: string | undefined;
   readonly userId?: string | undefined;
+  readonly spend?: ApprovalSpend | undefined;
 }
 
 export interface DecideInput {
@@ -129,6 +137,12 @@ const CreateInputSchema = z.strictObject({
   ruleId: NameSchema,
   agentId: NameSchema.optional(),
   userId: NameSchema.optional(),
+  spend: z
+    .strictObject({
+      amountMinor: z.number().refine(Number.isSafeInteger).refine((n) => n >= 0),
+      currency: z.string().regex(/^[A-Z]{3}$/),
+    })
+    .optional(),
 });
 const DecideInputSchema = z.strictObject({
   decision: z.enum(["approve", "deny"]),
@@ -146,6 +160,7 @@ interface MutableApproval {
   readonly ruleId: string;
   readonly agentId?: string | undefined;
   readonly userId?: string | undefined;
+  readonly spend?: ApprovalSpend | undefined;
   readonly createdAt: number;
   readonly expiresAt: number;
   status: ApprovalStatus;
@@ -225,6 +240,7 @@ export class ApprovalStore {
       ruleId: valid.ruleId,
       agentId: valid.agentId,
       userId: valid.userId,
+      ...(valid.spend !== undefined ? { spend: Object.freeze({ ...valid.spend }) } : {}),
       createdAt: now,
       expiresAt: now + valid.ttlSeconds * 1000,
       status: "pending",
@@ -456,6 +472,7 @@ export class ApprovalStore {
       expiresAt: r.expiresAt,
       decision: r.decision,
       consumedAt: r.consumedAt,
+      ...(r.spend !== undefined ? { spend: r.spend } : {}),
     });
   }
 

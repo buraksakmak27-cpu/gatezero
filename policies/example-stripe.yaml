@@ -1,0 +1,102 @@
+# GateZero Core — starter policy for a Stripe MCP server (v0.2 schema, with a budget)
+#
+# Goal: an agent may issue refunds, but only inside a hard money envelope:
+#   * at most $50.00 per refund (anything above is DENIED),
+#   * refunds above $10.00 wait for a human approval,
+#   * at most $200.00 of refunds per rolling 24 hours, across all calls,
+#   * deleting customers / accounts (or any other object) is refused outright.
+# Reads are allowed; every other write waits for a human.
+#
+# How the budget works:
+#   Amounts are integer MINOR units (cents) — GateZero never uses floating point
+#   for money. `create_refund` takes Stripe's `amount` in cents, so the
+#   extractor reads it with `unit: minor`. A refund WITHOUT `amount` (Stripe's
+#   "refund the full charge") cannot be priced, so it is DENIED (fail-closed):
+#   agents must always state the amount.
+#   The budget is reserved before the call is forwarded (or before the human is
+#   asked) and only counted as spent once the call actually ran.
+#
+# Limits to be aware of:
+#   * The envelope has a single currency (USD here). GateZero does not convert
+#     currencies: a 5000 in a EUR charge counts as USD 50.00. Use one policy per
+#     currency, or keep the agent on USD charges.
+#   * Budget state is kept in memory (it resets when GateZero restarts).
+#
+# Tool names follow the Stripe MCP server (`npx -y @stripe/mcp --tools=all`).
+# Check `tools/list` for the version you run and adjust. The API key is
+# injected from GateZero's environment, never passed on the command line.
+
+version: 1
+name: stripe-budgeted
+description: Refunds inside a hard USD envelope ($50/call, >$10 needs a human, $200/day); deletions denied.
+
+default: deny
+
+servers:
+  stripe:
+    command: npx
+    args: ["-y", "@stripe/mcp", "--tools=all"]
+    credentials:
+      STRIPE_SECRET_KEY: { from: env, key: GATEZERO_STRIPE_SECRET_KEY }
+
+rules:
+  - id: deny-deletions
+    effect: deny
+    server: stripe
+    tools: ["delete_*", "*_delete", "*_deletion", "close_account", "reject_account"]
+    reason: Deleting Stripe customers, accounts or other objects is prohibited.
+
+  - id: allow-refunds-within-budget
+    effect: allow
+    server: stripe
+    tools: [create_refund]
+    reason: Refunds are allowed inside the budget envelope (larger ones are escalated to a human).
+
+  - id: allow-reads
+    effect: allow
+    server: stripe
+    tools: ["list_*", "retrieve_*", "search_*", "get_*"]
+    reason: Read-only Stripe access.
+
+  # Listed explicitly: a "create_*" glob would also match create_refund, and
+  # require_approval outranks allow, so every refund would need a human and the
+  # budget envelope above would never apply. Unlisted tools are denied by default.
+  - id: approve-other-writes
+    effect: require_approval
+    server: stripe
+    tools:
+      - create_customer
+      - create_product
+      - create_price
+      - create_payment_link
+      - create_invoice
+      - create_invoice_item
+      - finalize_invoice
+      - create_coupon
+      - update_subscription
+      - cancel_subscription
+      - update_dispute
+    approval: { ttl_seconds: 300 }
+    reason: Other Stripe writes require a human approval.
+
+budget:
+  currency: USD
+  max_per_call_minor: 5000          # $50.00 hard ceiling per call
+  approval_threshold_minor: 1000    # > $10.00 -> human approval
+  approval_ttl_seconds: 300
+  window_limit_minor: 20000         # $200.00 ...
+  window_seconds: 86400             # ... per rolling 24 hours
+  cost_extractors:
+    - { tools: [create_refund], arg: amount, unit: minor }
+
+limits:
+  max_calls_per_minute: 30
+  max_consecutive_denies: 5
+
+audit:
+  sink: file
+  path: ./logs/gatezero-audit.jsonl
+  hash_chain: true
+  redact:
+    keys: [token, authorization, password, secret, api_key, card, cvc]
+    detectors: [github_token, openai_key, anthropic_key, aws_access_key, jwt, private_key, email]

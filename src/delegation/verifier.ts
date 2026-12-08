@@ -37,8 +37,18 @@ export type DelegationVerifyResult =
       readonly chainPath: readonly string[];
       /** Earliest expiry along the chain (ISO). */
       readonly effectiveExpiresAt: string;
+      /** Spend mandates along the chain (root to leaf), keyed by token id. ALL of them apply. */
+      readonly mandates: readonly DelegationMandate[];
     }
   | { readonly ok: false; readonly code: DelegationFailureCode; readonly failedIndex: number; readonly reason: string };
+
+/** One token's spend mandate (attenuation guarantees each is within its parent's). */
+export interface DelegationMandate {
+  readonly tokenId: string;
+  readonly currency: string;
+  readonly maxPerCallMinor: number;
+  readonly maxTotalMinor: number;
+}
 
 export interface VerifyDelegationOptions {
   /** Root public keys (SPKI PEM or loaded keys) allowed to mint depth-0 grants. */
@@ -152,5 +162,8 @@ function verifyUnsafe(chain: unknown, options: VerifyDelegationOptions): Delegat
     depth: leaf.depth,
     chainPath: Object.freeze([root.rootPrincipal, ...tokens.map((t) => t.subject)]),
     effectiveExpiresAt,
+    mandates: Object.freeze(
+      tokens.flatMap((t) => (t.budget !== undefined ? [Object.freeze({ tokenId: t.id, ...t.budget })] : [])),
+    ),
   });
 }

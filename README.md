@@ -32,6 +32,7 @@ GateZero ── circuit breaker / kill-switch ── delegation chain ── pol
 | Deterministic policy engine + starter policies (GitHub, filesystem, Postgres) | `gatezero run`, `gatezero serve` |
 | Ed25519-signed audit logs, signed checkpoints, offline proof bundles | `keygen`, `checkpoint`, `verify-audit`, `export-proof`, `verify-proof` |
 | Portable, signed action receipts for every executed call | `verify-receipt` |
+| Hard budget envelopes and delegated spend mandates (integer minor units, two-phase reservation) | `budget:` policy block, `GET /budget`, console readout |
 | Multi-agent delegation chains with strict scope narrowing | `token mint`, `token delegate`, `token verify` |
 | Blast-radius circuit breaker, rate limits, global kill-switch | `kill-switch status / trip / reset` |
 | Draft policy generator from observed tool names | `learn` |
@@ -272,6 +273,28 @@ node dist/cli.js verify-receipt --file receipt.json --public-key ./keys/gatezero
 - **Who gets one:** denied calls get no receipt; without a signing key nothing changes.
 - **Not single-use:** a receipt is a statement that a call happened, not something you redeem. Counterparties that care about replay should track `receiptId`.
 
+## Spend Mandates & Budget Envelopes
+
+A policy `budget` block puts a hard money envelope around metered tools (see `policies/example-stripe.yaml`):
+
+```yaml
+budget:
+  currency: USD
+  max_per_call_minor: 5000          # $50.00: above -> DENY
+  approval_threshold_minor: 1000    # above $10.00: allow is escalated to require_approval
+  window_limit_minor: 20000         # $200.00 ...
+  window_seconds: 86400             # ... per rolling 24 h
+  cost_extractors:
+    - { tools: [create_refund], arg: amount, unit: minor }   # or unit: major ("12.50"), or fixed_cost_minor
+```
+
+- **Integer minor units only.** `major` amounts are parsed exactly (at most 2 decimals; `"12.345"` is rejected). No floating-point arithmetic anywhere in budget math.
+- **Fail-closed cost extraction.** A metered call whose amount is missing, negative, non-finite, the wrong type or beyond `Number.MAX_SAFE_INTEGER` is denied.
+- **Two-phase reservation.** The amount is reserved synchronously before the call is forwarded or a human is asked, so concurrent calls can't race past a cap (20 parallel $20 calls against a $50 cap: exactly 2 run). Released on deny, expiry or cancellation; committed once the downstream call was attempted.
+- **Delegated spend mandates.** Delegation tokens can carry `budget: { currency, maxPerCallMinor, maxTotalMinor }`. A child may add or narrow a mandate, never drop, widen or re-currency it (`PRIVILEGE_ESCALATION`). Every mandate on the chain is enforced, so siblings share their parent's total.
+- **Evidence.** Audit entries and signed action receipts carry `spend: { amountMinor, currency }`; `verify-receipt` prints it. `GET /budget` (Bearer) and the console show the remaining envelope.
+- **Limits:** one currency per policy, no conversion; `major` assumes 2 decimal places (use `minor` for zero-decimal currencies); budget and mandate totals are in memory and reset on restart.
+
 ## Delegation chains (multi-agent)
 
 A human or orchestrator mints a root grant for an agent; that agent can delegate a **narrower** grant to a sub-agent, and so on (max depth 5). Each hop:
@@ -327,7 +350,7 @@ Only tool **names** are recorded, never argument values. `--passthrough` forward
 
 ## Security guarantees
 
-All guarantees are enforced in code and covered by the test suite (806 Vitest tests). It includes end-to-end tests that spawn the real CLI against real MCP servers over stdio and Streamable HTTP.
+All guarantees are enforced in code and covered by the test suite (919 Vitest tests). It includes end-to-end tests that spawn the real CLI against real MCP servers over stdio and Streamable HTTP.
 
 | Guarantee | What it means | Where it's tested |
 |---|---|---|

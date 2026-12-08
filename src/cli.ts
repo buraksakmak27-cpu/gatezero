@@ -75,6 +75,7 @@ import { createGatewayServer, Gateway } from "./proxy/gateway.js";
 import { VERSION } from "./version.js";
 import { isLoopbackHost, startHttpGateway, type HttpGateway } from "./proxy/http-gateway.js";
 import { verifyActionReceipt } from "./receipts/receipt.js";
+import { BudgetLedger, formatMinor } from "./budget/ledger.js";
 
 export { VERSION };
 const DEFAULT_TOKEN_ENV = "GATEZERO_APPROVAL_TOKEN";
@@ -334,6 +335,8 @@ async function startGatewayStack(values: GatewayFlagValues, io: CliIO, log: (mes
   const approvals = new ApprovalStore();
   // Circuit breaker / kill-switch, shared by the gateway and the /kill-switch API.
   const breaker = new CircuitBreaker(policy.limits ?? {});
+  // Budget envelope (if the policy has one), shared by the gateway and GET /budget.
+  const ledger = policy.budget !== undefined ? new BudgetLedger(policy.budget) : undefined;
   type Notifier = (approval: ApprovalView, signal: AbortSignal) => Promise<void>;
   const notifiers: Notifier[] = [];
   let approvalServer: ApprovalServer | undefined;
@@ -383,6 +386,7 @@ async function startGatewayStack(values: GatewayFlagValues, io: CliIO, log: (mes
       token,
       port,
       killSwitch: breaker,
+      ...(ledger !== undefined ? { budget: ledger } : {}),
       ...(slackSigningSecret !== undefined ? { slackSigningSecret } : {}),
       ...(onRequestCreated !== undefined ? { onRequestCreated, notifyFailurePolicy: "deny" as const } : {}),
       onNotifyError: (id, err) => log(`approval notification failed for ${id}: ${errorMessage(err)}`),
@@ -418,6 +422,7 @@ async function startGatewayStack(values: GatewayFlagValues, io: CliIO, log: (mes
     secrets,
     log,
     breaker,
+    ...(ledger !== undefined ? { ledger } : {}),
     delegation: { trustedRootKeys: rootKeys },
   });
 
@@ -440,6 +445,12 @@ async function startGatewayStack(values: GatewayFlagValues, io: CliIO, log: (mes
         ]
           .filter((x) => x !== null)
           .join(", ")}`,
+  );
+  const budget = policy.budget;
+  log(
+    budget === undefined
+      ? "budget: none configured"
+      : `budget: ${formatMinor(budget.window_limit_minor, budget.currency)} per ${budget.window_seconds}s, max ${formatMinor(budget.max_per_call_minor, budget.currency)} per call${budget.approval_threshold_minor !== undefined ? `, human approval above ${formatMinor(budget.approval_threshold_minor, budget.currency)}` : ""} (${budget.cost_extractors.length} cost extractor(s))`,
   );
   if (tokenEnv === undefined) {
     log(`ephemeral approval token (valid until exit): ${token}`);
@@ -815,6 +826,7 @@ async function verifyReceiptCommand(args: readonly string[], io: CliIO): Promise
       `  policy:     ${r.policyHash} (rule ${r.matchedRuleId}, effect ${r.effect})`,
       `  approval:   ${r.approval !== undefined ? `${r.approval.approverId} at ${r.approval.approvedAt} (approvalId ${r.approval.approvalId})` : "none (allowed by policy)"}`,
       `  delegation: ${d !== undefined ? `${d.chainPath.join(" -> ")} (root ${d.rootPrincipal}, depth ${d.depth})` : "none"}`,
+      `  spend:      ${r.spend !== undefined ? formatMinor(r.spend.amountMinor, r.spend.currency) : "none (unmetered)"}`,
       `  audit link: seq ${r.auditSeq}, entryHash ${r.auditEntryHash}`,
       `  arguments:  ${values["args-json"] !== undefined ? "MATCH (--args-json hashes to argsHash)" : `argsHash ${r.argsHash} (pass --args-json to check)`}`,
       `  result:     ${result !== undefined ? "MATCH (the result in the file hashes to resultHash)" : `resultHash ${r.resultHash}`}`,

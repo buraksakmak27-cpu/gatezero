@@ -42,14 +42,15 @@ class FakeElement {
   all(): FakeElement[] { return [this, ...this.children.flatMap((c) => c.all())]; }
 }
 
-function boot(responses: { pending: unknown; killSwitch?: unknown }) {
+function boot(responses: { pending: unknown; killSwitch?: unknown; budget?: unknown }) {
   const ids = [...CONSOLE_HTML.matchAll(/id="([^"]+)"/g)].map((m) => m[1] ?? "");
   const elements = new Map(ids.map((id) => [id, new FakeElement("div", id)]));
   const calls: { path: string; init: { headers: Record<string, string>; body?: string; method: string } }[] = [];
   const store = new Map<string, string>();
   const fetch = vi.fn(async (path: string, init: { headers: Record<string, string>; body?: string; method: string }) => {
     calls.push({ path, init });
-    const body = path === "/approvals/pending" ? responses.pending : path === "/kill-switch" ? (responses.killSwitch ?? { killSwitch: { tripped: false, consecutiveDenies: 0 } }) : { approval: {} };
+    if (path === "/budget" && responses.budget === undefined) return { status: 404, json: async () => ({ error: "Not found" }) };
+    const body = path === "/approvals/pending" ? responses.pending : path === "/kill-switch" ? (responses.killSwitch ?? { killSwitch: { tripped: false, consecutiveDenies: 0 } }) : path === "/budget" ? responses.budget : { approval: {} };
     return { status: 200, json: async () => body };
   });
   const intervals: (() => void)[] = [];
@@ -69,6 +70,7 @@ function boot(responses: { pending: unknown; killSwitch?: unknown }) {
     String,
     Math,
     Boolean,
+    Number,
     encodeURIComponent,
   };
   runInNewContext(CONSOLE_SCRIPT, context);
@@ -149,5 +151,33 @@ describe("console script in a fake DOM", () => {
     expect(el("ks-reason").textContent).toBe("<b>runaway</b>");
     expect(el("ks-denies").textContent).toBe("4");
     expect(el("killswitch").classList.contains("tripped")).toBe(true);
+  });
+});
+
+describe("console budget panel", () => {
+  it("shows the live budget (integer formatting) and the spend on approval cards; hidden without a budget", async () => {
+    const approval = {
+      approvalId: "c".repeat(32), server: "stripe", tool: "create_refund", ruleId: "allow-refunds", reason: "Escalated",
+      arguments: { amount: 1500 }, spend: { amountMinor: 1500, currency: "USD" }, expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    };
+    const { el } = boot({ pending: { approvals: [approval] }, budget: { budget: { currency: "USD", windowLimitMinor: 20000, windowSeconds: 86400, spentMinor: 4005, reservedMinor: 1500, remainingMinor: 14495, maxPerCallMinor: 5000, approvalThresholdMinor: 1000 } } });
+    el("token").value = "t";
+    for (const fn of el("login").listeners.get("submit") ?? []) fn({ preventDefault: () => undefined });
+    await flush();
+    await flush();
+    expect(el("budget").classList.contains("hidden")).toBe(false);
+    expect(el("budget-remaining").textContent).toBe("USD 144.95 of USD 200.00 left");
+    expect(el("budget-spent").textContent).toBe("USD 40.05");
+    expect(el("budget-reserved").textContent).toBe("USD 15.00");
+    expect(el("budget-caps").textContent).toBe("USD 50.00 per call; approval above USD 10.00");
+    expect((el("budget-bar") as unknown as { value: number }).value).toBe(5505);
+    expect(el("approvals").textContent).toContain("USD 15.00");
+
+    const none = boot({ pending: { approvals: [] } });
+    none.el("token").value = "t";
+    for (const fn of none.el("login").listeners.get("submit") ?? []) fn({ preventDefault: () => undefined });
+    await flush();
+    await flush();
+    expect(none.el("budget").classList.contains("hidden")).toBe(true);
   });
 });

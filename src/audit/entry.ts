@@ -51,6 +51,13 @@ export const AuditEventSchema = z.strictObject({
       chainPath: z.array(z.string().max(256)).min(1).max(17),
     })
     .optional(),
+  /** Cost of a metered call in integer minor units (v0.2 budgets): requested, held or spent per eventType. */
+  spend: z
+    .strictObject({
+      amountMinor: z.number().refine(Number.isSafeInteger, "safe integer").refine((n) => n >= 0, "non-negative"),
+      currency: z.string().regex(/^[A-Z]{3}$/),
+    })
+    .optional(),
 });
 
 export const AuditEntrySchema = z.strictObject({

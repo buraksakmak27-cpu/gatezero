@@ -48,6 +48,9 @@ dt { color:var(--muted); } dd { margin:0; overflow-wrap:anywhere; }
 .ttl.low { color:var(--warn); } .ttl.expired { color:var(--bad); }
 pre { background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:10px; overflow:auto; max-height:320px; margin:8px 0; white-space:pre-wrap; overflow-wrap:anywhere; }
 .hidden { display:none !important; }
+progress { width:100%; height:14px; margin:8px 0; accent-color:var(--ok); }
+progress.low { accent-color:var(--warn); } progress.out { accent-color:var(--bad); }
+.spend { font-weight:600; }
 `;
 
 const SCRIPT = `
@@ -129,6 +132,7 @@ const SCRIPT = `
     field(dl, "Tool", a.tool);
     field(dl, "Rule", a.ruleId);
     field(dl, "Reason", a.reason);
+    if (a.spend && Number.isSafeInteger(a.spend.amountMinor)) field(dl, "Spend", money(a.spend.amountMinor, a.spend.currency));
     field(dl, "Agent", a.agentId);
     field(dl, "User", a.userId);
     field(dl, "Approval ID", a.approvalId);
@@ -198,6 +202,32 @@ const SCRIPT = `
   }
 
   // ---- kill-switch --------------------------------------------------------
+  // ---- budget -------------------------------------------------------------
+  /** Integer minor units -> "USD 12.50" (integer arithmetic only). */
+  function money(minor, currency) {
+    if (!Number.isSafeInteger(minor)) return "?";
+    const whole = Math.trunc(minor / 100);
+    const cents = minor - whole * 100;
+    return String(currency || "") + " " + whole + "." + String(cents).padStart(2, "0");
+  }
+  function renderBudget(r) {
+    const active = r.status === 200 && r.data && r.data.budget;
+    byId("budget").classList.toggle("hidden", !active);
+    if (!active) return;
+    const b = r.data.budget;
+    const bar = byId("budget-bar");
+    bar.max = b.windowLimitMinor;
+    bar.value = b.spentMinor + b.reservedMinor;
+    const ratio = b.windowLimitMinor > 0 ? b.remainingMinor / b.windowLimitMinor : 0;
+    bar.className = ratio <= 0 ? "out" : ratio < 0.2 ? "low" : "";
+    byId("budget-remaining").textContent = money(b.remainingMinor, b.currency) + " of " + money(b.windowLimitMinor, b.currency) + " left";
+    byId("budget-spent").textContent = money(b.spentMinor, b.currency);
+    byId("budget-reserved").textContent = money(b.reservedMinor, b.currency);
+    byId("budget-window").textContent = String(b.windowSeconds) + "s (sliding)";
+    byId("budget-caps").textContent = money(b.maxPerCallMinor, b.currency) + " per call" +
+      (b.approvalThresholdMinor === null ? "" : "; approval above " + money(b.approvalThresholdMinor, b.currency));
+  }
+
   function renderKillSwitch(r) {
     const panel = byId("killswitch");
     const unavailable = r.status === 404;
@@ -245,7 +275,8 @@ const SCRIPT = `
     if (polling || !token) return;
     polling = true;
     try {
-      const [pending, ks] = await Promise.all([api("/approvals/pending"), api("/kill-switch")]);
+      const [pending, ks, budget] = await Promise.all([api("/approvals/pending"), api("/kill-switch"), api("/budget")]);
+      renderBudget(budget);
       if (pending.status === 200 && pending.data && Array.isArray(pending.data.approvals)) renderApprovals(pending.data.approvals);
       else setStatus("Could not load approvals: " + errorText(pending), true);
       renderKillSwitch(ks);
@@ -301,6 +332,17 @@ const BODY = `<header>
         <button id="ks-trip" class="trip" type="button">Trip Kill-Switch</button><button id="ks-reset" type="button">Reset</button></div>
         <div id="ks-error" class="error"></div>
       </div>
+    </section>
+    <section id="budget" class="panel hidden">
+      <h2>Budget envelope</h2>
+      <div id="budget-remaining" class="spend">…</div>
+      <progress id="budget-bar" max="1" value="0"></progress>
+      <dl>
+        <dt>Spent in window</dt><dd id="budget-spent">-</dd>
+        <dt>Held (pending)</dt><dd id="budget-reserved">-</dd>
+        <dt>Window</dt><dd id="budget-window">-</dd>
+        <dt>Caps</dt><dd id="budget-caps">-</dd>
+      </dl>
     </section>
     <section class="panel">
       <h2>Pending approvals (<span id="count">0</span>)</h2>

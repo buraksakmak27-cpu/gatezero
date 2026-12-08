@@ -40,6 +40,7 @@ import type { PublicVerificationKey, SigningKey } from "../audit/signing.js";
 import { issueActionReceipt, receiptHash, resultForReceipt, type ActionReceipt } from "../receipts/receipt.js";
 import { verifyDelegationChain } from "../delegation/verifier.js";
 import { CircuitBreaker, type BreakerEvent } from "../limits/breaker.js";
+import { BudgetLedger, formatMinor, type MandateLimit } from "../budget/ledger.js";
 import { evaluatePolicy, type PolicyDecision } from "../policy/evaluator.js";
 import type { LoadedPolicy } from "../policy/loader.js";
 import type { DownstreamTools } from "./downstream.js";
@@ -68,6 +69,9 @@ interface ReceiptContext {
   readonly decision: Extract<PolicyDecision, { effect: "allow" | "require_approval" }>;
   readonly approval?: ActionReceipt["approval"];
   readonly delegation?: DelegationSummary | undefined;
+  /** Budget reservation to commit once the downstream call has been attempted. */
+  readonly spend?: Spend | undefined;
+  readonly reservationId?: string | undefined;
 }
 
 export interface GatewayOptions {
@@ -104,6 +108,11 @@ export interface GatewayOptions {
    * neither, no receipts are issued (unchanged v0.1 behavior).
    */
   readonly receiptSigner?: SigningKey;
+  /**
+   * Budget ledger. Defaults to one built from the policy's `budget` block (none
+   * without one). Pass one to share it with the approval server's /budget API.
+   */
+  readonly ledger?: BudgetLedger;
 }
 
 export interface DelegationOptions {
@@ -116,8 +125,20 @@ export interface DelegationOptions {
 type DelegationSummary = NonNullable<AuditEvent["delegation"]>;
 
 type DelegationCheck =
-  | { readonly ok: true; readonly summary: DelegationSummary | undefined }
+  | { readonly ok: true; readonly summary: DelegationSummary | undefined; readonly mandates: readonly MandateLimit[] }
   | { readonly ok: false; readonly reason: string };
+
+/** Cost of a metered call (integer minor units). */
+interface Spend {
+  readonly amountMinor: number;
+  readonly currency: string;
+}
+
+/** Outcome of the budget step for one call (computed synchronously, before any await). */
+type BudgetGate =
+  | { readonly kind: "unmetered" }
+  | { readonly kind: "denied"; readonly reason: string; readonly spend?: Spend }
+  | { readonly kind: "reserved"; readonly reservationId: string; readonly spend: Spend; readonly escalate: boolean };
 
 /** Sends one MCP `notifications/progress` for the current request. */
 export type ProgressReporter = (progress: number, message: string) => Promise<void>;
@@ -160,12 +181,15 @@ export class Gateway {
 
   readonly #breaker: CircuitBreaker;
   readonly #receiptSigner: SigningKey | undefined;
+  readonly #ledger: BudgetLedger | undefined;
 
   constructor(options: GatewayOptions) {
     this.#o = options;
     this.#breaker = options.breaker ?? new CircuitBreaker(options.loaded.policy.limits ?? {});
     this.#breaker.subscribe((event) => this.#onBreakerEvent(event));
     this.#receiptSigner = options.receiptSigner ?? options.audit.signer;
+    const budget = options.loaded.policy.budget;
+    this.#ledger = options.ledger ?? (budget !== undefined ? new BudgetLedger(budget) : undefined);
     this.#redact = createRedactor(options.redaction);
     this.#scrub = createResponseScrubber(options.secrets, options.redaction.detectors);
     this.#now = options.now ?? (() => new Date());
@@ -242,7 +266,7 @@ export class Gateway {
         ...(summary !== undefined ? { delegation: summary } : {}),
       };
 
-      const decision = evaluatePolicy(
+      const evaluated = evaluatePolicy(
         this.#o.loaded,
         { server: this.#o.serverId, tool, arguments: args },
         {
@@ -251,7 +275,14 @@ export class Gateway {
           ...(effectiveCtx.userId ? { userId: effectiveCtx.userId } : {}),
         },
       );
+
+      // Budget: extract the cost and RESERVE it in this same synchronous section,
+      // before any await, so concurrent calls can never race past a cap.
+      const budgetGate = this.#budgetGate(evaluated, tool, args, delegation.mandates, requestId);
+      const decision = this.#applyBudget(evaluated, budgetGate);
       this.#breaker.recordDecision(decision.effect, tool);
+      const spend = budgetGate.kind === "unmetered" ? undefined : budgetGate.spend;
+      const reservationId = budgetGate.kind === "reserved" ? budgetGate.reservationId : undefined;
       const audit: AuditFn = (eventType, reason) =>
         this.#audit({
           ...auditBase,
@@ -262,11 +293,18 @@ export class Gateway {
           reason,
           arguments: redactedArgs,
           evaluationMs: decision.evaluationMs,
+          ...(spend !== undefined ? { spend } : {}),
         });
 
-      // Audit BEFORE acting. No audit, no action.
-      await audit("decision", decision.reason);
-      return await this.#enforce(decision, tool, args, redactedArgs, audit, effectiveCtx, requestId, summary);
+      try {
+        // Audit BEFORE acting. No audit, no action.
+        await audit("decision", decision.reason);
+        return await this.#enforce(decision, tool, args, redactedArgs, audit, effectiveCtx, requestId, summary, spend, reservationId);
+      } finally {
+        // Denied, expired, cancelled or failed before execution: give the budget back.
+        // (No-op if #forward already committed it.)
+        if (reservationId !== undefined) this.#ledger?.release(reservationId);
+      }
     } catch (err: unknown) {
       if (err instanceof AuditUnavailable) {
         this.#log(`audit write failed for request ${requestId}; call denied (fail-closed)`);
@@ -298,6 +336,8 @@ export class Gateway {
     ctx: CallContext,
     requestId: string,
     delegation: DelegationSummary | undefined,
+    spend: Spend | undefined,
+    reservationId: string | undefined,
   ): Promise<CallToolResult> {
     switch (decision.effect) {
       case "deny": {
@@ -306,7 +346,7 @@ export class Gateway {
       }
 
       case "allow":
-        return this.#forward(tool, args, audit, ctx, { requestId, decision, delegation });
+        return this.#forward(tool, args, audit, ctx, { requestId, decision, delegation, spend, reservationId });
 
       case "require_approval": {
         const ttlSeconds = decision.approvalConfig.ttl_seconds;
@@ -320,6 +360,7 @@ export class Gateway {
           ruleId: decision.matchedRuleId,
           agentId: clip(ctx.agentId),
           userId: clip(ctx.userId),
+          ...(spend !== undefined ? { spend } : {}),
         });
         const { approvalId } = request;
         await audit("approval_requested", `Approval requested (approvalId=${approvalId}, ttl=${ttlSeconds}s): ${decision.reason}`);
@@ -372,6 +413,8 @@ export class Gateway {
               requestId,
               decision,
               delegation,
+              spend,
+              reservationId,
               approval: {
                 approvalId,
                 approverId: approver,
@@ -411,6 +454,8 @@ export class Gateway {
       result = deniedResult(`Downstream tool call failed: ${message}`);
       auditReason = `Downstream call failed: ${message.slice(0, 500)}`;
     }
+    // The downstream call was attempted: the money may have moved, so the spend counts.
+    if (receiptCtx.reservationId !== undefined) this.#ledger?.commit(receiptCtx.reservationId);
     // If the outcome cannot be audited, the agent does not receive it.
     const link = await audit("execution_result", auditReason);
     return this.#attachReceipt(result, tool, args, link, receiptCtx);
@@ -450,6 +495,7 @@ export class Gateway {
                 },
               }
             : {}),
+          ...(ctx.spend !== undefined ? { spend: { amountMinor: ctx.spend.amountMinor, currency: ctx.spend.currency } } : {}),
           auditSeq: link.seq,
           auditEntryHash: link.entryHash,
         },
@@ -461,6 +507,47 @@ export class Gateway {
       this.#log(`could not issue an action receipt for request ${ctx.requestId}: ${this.#scrub.text(errorMessage(err)).slice(0, 300)}`);
       return result;
     }
+  }
+
+  /** The budget ledger, if the policy (or the caller) configured one. */
+  get ledger(): BudgetLedger | undefined {
+    return this.#ledger;
+  }
+
+  /**
+   * Cost extraction + reservation. Synchronous by design. Only calls the
+   * policy would let through (allow / require_approval) are metered; a
+   * metered call whose cost cannot be determined exactly is denied.
+   */
+  #budgetGate(decision: PolicyDecision, tool: string, args: Record<string, unknown>, mandates: readonly MandateLimit[], requestId: string): BudgetGate {
+    const ledger = this.#ledger;
+    if (ledger === undefined || decision.effect === "deny") return { kind: "unmetered" };
+    const cost = ledger.extractCost(tool, args);
+    if (!cost.metered) return { kind: "unmetered" };
+    if ("error" in cost) return { kind: "denied", reason: `Budget: cost cannot be determined (fail-closed): ${cost.error}` };
+    const spend: Spend = { amountMinor: cost.amountMinor, currency: ledger.currency };
+    const reserved = ledger.reserve({ requestId, tool, amountMinor: cost.amountMinor, mandates });
+    if (!reserved.ok) return { kind: "denied", reason: `Budget denied (${reserved.code}): ${reserved.reason}`, spend };
+    return { kind: "reserved", reservationId: reserved.reservationId, spend, escalate: reserved.requiresApproval };
+  }
+
+  /** Apply the budget outcome to the policy decision: deny, or escalate allow -> require_approval. */
+  #applyBudget(decision: PolicyDecision, gate: BudgetGate): PolicyDecision {
+    if (gate.kind === "denied") {
+      return { effect: "deny", matchedRuleId: decision.matchedRuleId, reason: gate.reason, policyHash: decision.policyHash, evaluationMs: decision.evaluationMs };
+    }
+    if (gate.kind === "reserved" && gate.escalate && decision.effect === "allow") {
+      const threshold = this.#ledger?.status().approvalThresholdMinor ?? 0;
+      return {
+        effect: "require_approval",
+        matchedRuleId: decision.matchedRuleId,
+        reason: `${decision.reason} Escalated: spend ${formatMinor(gate.spend.amountMinor, gate.spend.currency)} exceeds the approval threshold of ${formatMinor(threshold, gate.spend.currency)}.`,
+        policyHash: decision.policyHash,
+        evaluationMs: decision.evaluationMs,
+        approvalConfig: { ttl_seconds: this.#ledger?.approvalTtlSeconds ?? 300, single_use: true },
+      };
+    }
+    return decision;
   }
 
   /** The breaker used by this gateway (shared with the kill-switch API). */
@@ -506,7 +593,7 @@ export class Gateway {
     if (chain === undefined) {
       return required
         ? { ok: false, reason: `Delegation required: server "${this.#o.serverId}" only accepts calls with a delegation chain (fail-closed)` }
-        : { ok: true, summary: undefined };
+        : { ok: true, summary: undefined, mandates: [] };
     }
     const keys = this.#o.delegation?.trustedRootKeys ?? [];
     if (keys.length === 0) return { ok: false, reason: "Delegation rejected: no trusted delegation root keys are configured (fail-closed)" };
@@ -520,7 +607,11 @@ export class Gateway {
     if (!result.ok) {
       return { ok: false, reason: `Delegation rejected (${result.code} at token ${result.failedIndex}): ${result.reason.slice(0, 300)}` };
     }
-    return { ok: true, summary: { rootPrincipal: result.rootPrincipal, depth: result.depth, chainPath: [...result.chainPath] } };
+    return {
+      ok: true,
+      summary: { rootPrincipal: result.rootPrincipal, depth: result.depth, chainPath: [...result.chainPath] },
+      mandates: result.mandates.map((m) => ({ key: m.tokenId, currency: m.currency, maxPerCallMinor: m.maxPerCallMinor, maxTotalMinor: m.maxTotalMinor })),
+    };
   }
 
   /**

@@ -62,6 +62,13 @@ const ReceiptObjectSchema = z.strictObject({
   effect: z.enum(["allow", "require_approval"]),
   approval: ReceiptApprovalSchema.optional(),
   delegation: ReceiptDelegationSchema.optional(),
+  /** Amount committed against the budget for this call (integer minor units). */
+  spend: z
+    .strictObject({
+      amountMinor: z.number().refine(Number.isSafeInteger, "safe integer").refine((n) => n >= 0, "non-negative"),
+      currency: z.string().regex(/^[A-Z]{3}$/, "currency code"),
+    })
+    .optional(),
   auditSeq: z.number().int().positive(),
   auditEntryHash: HEX64,
   keyId: z.string().regex(KEY_ID_PATTERN, "keyId"),

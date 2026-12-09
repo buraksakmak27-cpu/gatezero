@@ -9,6 +9,9 @@
  *   - who approved it:    approval { approvalId, approverId, approvedAt, argsHash }
  *   - who initiated it:   delegation { rootPrincipal, subject, depth, chainPath }
  *   - audit link:         auditSeq + auditEntryHash of the `execution_result` entry
+ *   - information flow:   integrity ("trusted" | "untrusted") of the agent session
+ *                         when the call was authorized, taintSources (provenance),
+ *                         declassifiedBy (the approver who released a tainted call)
  *
  * It contains ONLY hashes of arguments and results, never raw values or
  * credentials. Anyone with the gateway's public key can verify it offline,
@@ -23,6 +26,7 @@ import { sign, timingSafeEqual, verify } from "node:crypto";
 import { z } from "zod";
 import { KEY_ID_PATTERN, loadPublicKey, SIGNATURE_PATTERN, type PublicVerificationKey, type SigningKey } from "../audit/signing.js";
 import { canonicalJson, sha256Hex } from "../utils/canonical.js";
+import { SessionIntegritySchema, TaintSourcesSchema } from "../ifc/session.js";
 
 export const RECEIPT_DOMAIN = "gatezero-receipt-v1\n";
 export const RECEIPT_VERSION = "1.0";
@@ -69,6 +73,10 @@ const ReceiptObjectSchema = z.strictObject({
       currency: z.string().regex(/^[A-Z]{3}$/, "currency code"),
     })
     .optional(),
+  /** Session integrity when the call was authorized (absent in pre-IFC receipts). */
+  integrity: SessionIntegritySchema.optional(),
+  taintSources: TaintSourcesSchema.optional(),
+  declassifiedBy: Text(128).optional(),
   auditSeq: z.number().int().positive(),
   auditEntryHash: HEX64,
   keyId: z.string().regex(KEY_ID_PATTERN, "keyId"),
@@ -85,6 +93,16 @@ export const ActionReceiptSchema = ReceiptObjectSchema.superRefine((r, ctx) => {
   }
   if (r.approval !== undefined && r.approval.argsHash !== r.argsHash) {
     ctx.addIssue({ code: "custom", path: ["approval", "argsHash"], message: "approval was bound to different arguments" });
+  }
+  // IFC consistency: provenance only on tainted receipts; declassification only by the approver of this call.
+  if (r.integrity === "untrusted" && (r.taintSources === undefined || r.taintSources.length === 0)) {
+    ctx.addIssue({ code: "custom", path: ["taintSources"], message: "untrusted receipts must name their taint sources" });
+  }
+  if (r.integrity !== "untrusted" && r.taintSources !== undefined && r.taintSources.length > 0) {
+    ctx.addIssue({ code: "custom", path: ["taintSources"], message: "only untrusted receipts may carry taint sources" });
+  }
+  if (r.declassifiedBy !== undefined && (r.integrity !== "untrusted" || r.approval === undefined || r.approval.approverId !== r.declassifiedBy)) {
+    ctx.addIssue({ code: "custom", path: ["declassifiedBy"], message: "declassifiedBy must be the approver of an untrusted, human-approved call" });
   }
   if (r.delegation !== undefined) {
     const path = r.delegation.chainPath;

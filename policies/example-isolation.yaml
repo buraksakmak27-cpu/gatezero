@@ -1,0 +1,87 @@
+# GateZero policy template: structural prompt-injection isolation (IFC).
+#
+# An agent that reads external content (email, web pages, GitHub issues) may be
+# reading an attacker's instructions. GateZero cannot tell whether the model
+# obeyed them, so it doesn't try: once an `untrusted_source` tool has returned
+# data to the agent, the session's integrity becomes "untrusted" (one-way), and
+# every tool that needs a trusted context is blocked (TAINT_VIOLATION), even
+# though an allow rule matches it. This is deterministic: no LLM judges anything.
+#
+#   gatezero run --policy policies/example-isolation.yaml --server workspace
+#   npm run demo:isolation
+version: 1
+name: workspace-isolation
+description: Email + issue tracker agent with deterministic information flow control
+default: deny
+
+# Fail-closed classification: after taint, every tool needs a trusted context
+# unless all of its matching rules say `read_only: true`.
+isolate_untrusted_flow: true
+# What happens to a tainted call that needs a trusted context: deny (default)
+# or require_approval (one-shot human declassification). Rules can override it.
+on_tainted: deny
+
+servers:
+  workspace:
+    command: npx
+    args: ["-y", "@example/workspace-mcp-server"]
+    credentials:
+      WORKSPACE_TOKEN: { from: env, key: WORKSPACE_TOKEN }
+
+rules:
+  - id: deny-forwarding-rules
+    effect: deny
+    server: workspace
+    tools: [create_mail_filter, set_forwarding]
+    reason: Mail forwarding rules are a classic exfiltration channel
+
+  # Untrusted sources: their output can carry injected instructions.
+  - id: read-external-mail
+    effect: allow
+    server: workspace
+    tools: [read_email, search_email]
+    untrusted_source: true
+    taint_labels: [external-email]
+    read_only: true
+    reason: Reading mail is allowed, but taints the session
+
+  - id: read-public-issues
+    effect: allow
+    server: workspace
+    tools: [get_issue, list_issues]
+    untrusted_source: true
+    taint_labels: [public-issue]
+    read_only: true
+    reason: Public issues are written by anyone
+
+  # Internal data: read-only, not attacker-controlled.
+  - id: read-internal-docs
+    effect: allow
+    server: workspace
+    tools: [read_doc]
+    read_only: true
+    reason: Internal documents
+
+  # Egress / mutation: allowed only from a trusted context.
+  - id: send-email
+    effect: allow
+    server: workspace
+    tools: [send_email]
+    requires_trusted_context: true
+    reason: The agent may send mail on the user's behalf
+
+  - id: create-issue
+    effect: allow
+    server: workspace
+    tools: [create_issue, comment_issue]
+    requires_trusted_context: true
+    on_tainted: require_approval
+    reason: Filing issues is allowed; from a tainted session a human must release each one
+
+audit:
+  sink: file
+  path: ./gatezero-audit.jsonl
+  hash_chain: true
+  redact:
+    keys: [token, authorization, password, secret, api_key]
+    detectors: [github_token, openai_key, anthropic_key, aws_access_key, jwt, private_key, email]

@@ -7,10 +7,19 @@
  * influences the decision).
  *
  * Precedence: deny > require_approval > allow > default deny.
+ *
+ * Information Flow Control (IFC): the session's integrity ("trusted" |
+ * "untrusted") arrives in the context like the timestamp. If the session is
+ * untrusted and the call needs a trusted context, the matched allow /
+ * require_approval is overridden: DENY (`TAINT_VIOLATION`) or, when every
+ * matching rule says `on_tainted: require_approval`, a one-shot human
+ * declassification. Flags are combined conservatively over ALL matching
+ * rules, so rule order can never switch a check off.
  */
 import { globMatch } from "./glob.js";
 import type { LoadedPolicy } from "./loader.js";
-import { FORBIDDEN_KEYS, type ApprovalConfig, type Condition, type Rule, type Scalar } from "./schema.js";
+import type { SessionIntegrity } from "../ifc/session.js";
+import { FORBIDDEN_KEYS, type ApprovalConfig, type Condition, type OnTainted, type Policy, type Rule, type Scalar } from "./schema.js";
 
 export interface ToolCallRequest {
   readonly server: string;
@@ -23,12 +32,28 @@ export interface EvaluationContext {
   readonly timestamp: string;
   readonly agentId?: string;
   readonly userId?: string;
+  /** Integrity of the calling session (IFC). Omitted = "trusted" (no untrusted data seen). */
+  readonly integrity?: SessionIntegrity;
+}
+
+/** IFC classification of a call, derived from every matching allow / require_approval rule. */
+export interface FlowAssessment {
+  /** Running the tool taints the session. */
+  readonly untrustedSource: boolean;
+  /** Union of the matching rules' taint_labels (sorted, unique). */
+  readonly taintLabels: readonly string[];
+  /** The tool may only run in a trusted session (or after a declassification). */
+  readonly requiresTrustedContext: boolean;
+  readonly onTainted: OnTainted;
+  /** Set when the session's taint changed the outcome. */
+  readonly taint?: "violation" | "declassification";
 }
 
 interface DecisionBase {
   readonly reason: string;
   readonly policyHash: string;
   readonly evaluationMs: number;
+  readonly flow?: FlowAssessment;
 }
 
 export type PolicyDecision =
@@ -42,19 +67,24 @@ export type PolicyDecision =
 
 /** A decision before timing metadata is attached. */
 export type Verdict =
-  | { readonly effect: "allow"; readonly matchedRuleId: string; readonly reason: string }
+  | { readonly effect: "allow"; readonly matchedRuleId: string; readonly reason: string; readonly flow?: FlowAssessment }
   | {
       readonly effect: "require_approval";
       readonly matchedRuleId: string;
       readonly reason: string;
       readonly approvalConfig: ApprovalConfig;
+      readonly flow?: FlowAssessment;
     }
-  | { readonly effect: "deny"; readonly matchedRuleId: string | null; readonly reason: string };
+  | { readonly effect: "deny"; readonly matchedRuleId: string | null; readonly reason: string; readonly flow?: FlowAssessment };
 
 export const REASON_DEFAULT_DENY = "No matching rule (default deny)";
 export const REASON_EVALUATION_ERROR = "Policy evaluation error (fail-closed)";
 export const REASON_INVALID_REQUEST = "Invalid request (fail-closed)";
 export const REASON_INVALID_CONTEXT = "Invalid evaluation context (fail-closed)";
+/** Prefix of every IFC block reason (also the code agents and operators see). */
+export const TAINT_VIOLATION = "TAINT_VIOLATION";
+/** TTL of a declassification approval when the matched rule has no approval block of its own. */
+export const DEFAULT_DECLASSIFICATION_TTL_SECONDS = 300;
 
 const MAX_NAME_LENGTH = 256;
 const UNKNOWN_POLICY_HASH = "unknown";
@@ -80,10 +110,11 @@ function isValidRequest(request: unknown): request is ToolCallRequest {
 
 function isValidContext(context: unknown): context is EvaluationContext {
   if (!isPlainObject(context)) return false;
-  const { timestamp, agentId, userId } = context;
+  const { timestamp, agentId, userId, integrity } = context;
   if (typeof timestamp !== "string" || Number.isNaN(Date.parse(timestamp))) return false;
   if (agentId !== undefined && typeof agentId !== "string") return false;
   if (userId !== undefined && typeof userId !== "string") return false;
+  if (integrity !== undefined && integrity !== "trusted" && integrity !== "untrusted") return false;
   return true;
 }
 
@@ -173,7 +204,8 @@ function assertRuleShape(rule: Rule): void {
     typeof r["id"] !== "string" ||
     typeof r["server"] !== "string" ||
     !Array.isArray(r["tools"]) ||
-    !(r["conditions"] === undefined || Array.isArray(r["conditions"]))
+    !(r["conditions"] === undefined || Array.isArray(r["conditions"])) ||
+    !(r["taint_labels"] === undefined || Array.isArray(r["taint_labels"]))
   ) {
     throw new Error("Corrupted policy rule");
   }
@@ -201,6 +233,7 @@ export function decide(loaded: LoadedPolicy, request: unknown, context: unknown)
 
   let approvalMatch: Extract<Rule, { effect: "require_approval" }> | undefined;
   let allowMatch: Extract<Rule, { effect: "allow" }> | undefined;
+  const matched: FlowRule[] = [];
 
   for (const rule of loaded.policy.rules) {
     if (!ruleMatches(rule, request)) continue;
@@ -210,9 +243,11 @@ export function decide(loaded: LoadedPolicy, request: unknown, context: unknown)
         return { effect: "deny", matchedRuleId: rule.id, reason: rule.reason };
       case "require_approval":
         approvalMatch ??= rule;
+        matched.push(rule);
         break;
       case "allow":
         allowMatch ??= rule;
+        matched.push(rule);
         break;
       default: {
         const unreachable: never = rule;
@@ -221,18 +256,67 @@ export function decide(loaded: LoadedPolicy, request: unknown, context: unknown)
     }
   }
 
+  const winner = approvalMatch ?? allowMatch;
+  if (winner === undefined) return { effect: "deny", matchedRuleId: null, reason: REASON_DEFAULT_DENY };
+
+  const flow = assessFlow(loaded.policy, matched);
+  if (context.integrity === "untrusted" && flow.requiresTrustedContext) {
+    const why = `${TAINT_VIOLATION}: "${request.tool}" requires a trusted context, but this session has ingested untrusted data`;
+    switch (flow.onTainted) {
+      case "deny":
+        return { effect: "deny", matchedRuleId: winner.id, reason: `${why} (rule "${winner.id}" would otherwise apply; fail-closed)`, flow: { ...flow, taint: "violation" } };
+      case "require_approval":
+        return {
+          effect: "require_approval",
+          matchedRuleId: winner.id,
+          reason: `${why}. One-shot human declassification required (rule "${winner.id}": ${winner.reason})`,
+          approvalConfig: approvalMatch?.approval ?? { ttl_seconds: DEFAULT_DECLASSIFICATION_TTL_SECONDS, single_use: true },
+          flow: { ...flow, taint: "declassification" },
+        };
+      default: {
+        const unreachable: never = flow.onTainted;
+        throw new Error(`Unknown on_tainted: ${String(unreachable)}`);
+      }
+    }
+  }
+
   if (approvalMatch !== undefined) {
-    return {
-      effect: "require_approval",
-      matchedRuleId: approvalMatch.id,
-      reason: approvalMatch.reason,
-      approvalConfig: approvalMatch.approval,
-    };
+    return { effect: "require_approval", matchedRuleId: approvalMatch.id, reason: approvalMatch.reason, approvalConfig: approvalMatch.approval, flow };
   }
-  if (allowMatch !== undefined) {
-    return { effect: "allow", matchedRuleId: allowMatch.id, reason: allowMatch.reason };
+  return { effect: "allow", matchedRuleId: winner.id, reason: winner.reason, flow };
+}
+
+type FlowRule = Extract<Rule, { effect: "allow" | "require_approval" }>;
+
+/**
+ * Combine the IFC flags of every matching allow / require_approval rule,
+ * always in the restrictive direction:
+ * - untrusted source if ANY matching rule says so (labels are united);
+ * - needs a trusted context if ANY rule requires it, or (isolation mode) if
+ *   NOT EVERY matching rule is read_only;
+ * - on_tainted is "require_approval" only if EVERY matching rule (falling back
+ *   to the policy default, itself defaulting to "deny") says so.
+ */
+export function assessFlow(policy: Policy, matched: readonly FlowRule[]): FlowAssessment {
+  const isolated = policy.isolate_untrusted_flow === true;
+  const fallback: OnTainted = policy.on_tainted ?? "deny";
+  const labels = new Set<string>();
+  let untrustedSource = false;
+  let requiresTrustedContext = false;
+  let allReadOnly = matched.length > 0;
+  let onTainted: OnTainted = "require_approval";
+  for (const rule of matched) {
+    if (rule.untrusted_source === true) {
+      untrustedSource = true;
+      for (const label of rule.taint_labels ?? []) labels.add(label);
+    }
+    if (rule.requires_trusted_context === true) requiresTrustedContext = true;
+    if (rule.read_only !== true) allReadOnly = false;
+    if ((rule.on_tainted ?? fallback) === "deny") onTainted = "deny";
   }
-  return { effect: "deny", matchedRuleId: null, reason: REASON_DEFAULT_DENY };
+  if (isolated && !allReadOnly) requiresTrustedContext = true;
+  if (matched.length === 0) onTainted = "deny";
+  return { untrustedSource, taintLabels: [...labels].sort(), requiresTrustedContext, onTainted };
 }
 
 function readPolicyHash(loaded: unknown): string {

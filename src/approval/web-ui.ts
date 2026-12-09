@@ -51,6 +51,8 @@ pre { background:var(--bg); border:1px solid var(--line); border-radius:6px; pad
 progress { width:100%; height:14px; margin:8px 0; accent-color:var(--ok); }
 progress.low { accent-color:var(--warn); } progress.out { accent-color:var(--bad); }
 .spend { font-weight:600; }
+.taint { border:1px solid var(--warn); border-radius:6px; padding:8px 10px; margin:8px 0; }
+.taint strong { color:var(--warn); } .taint ul { margin:6px 0; padding-left:20px; }
 `;
 
 const SCRIPT = `
@@ -139,6 +141,17 @@ const SCRIPT = `
     const ttl = make("span", "ttl", "");
     dl.append(make("dt", "", "Expires in"), (() => { const dd = make("dd"); dd.append(ttl); return dd; })());
     root.append(dl);
+    if (a.declassification && Array.isArray(a.declassification.taintSources)) {
+      const box = make("div", "taint");
+      box.append(make("strong", "", "One-shot declassification: this agent session has ingested untrusted data"));
+      const list = make("ul");
+      for (const s of a.declassification.taintSources) {
+        const labels = Array.isArray(s.labels) && s.labels.length > 0 ? " [" + s.labels.join(", ") + "]" : "";
+        list.append(make("li", "", String(s.server) + " / " + String(s.tool) + labels + " at " + String(s.timestamp) + " (request " + String(s.requestId) + ")"));
+      }
+      box.append(list, make("div", "", "Approving releases ONLY this exact call (bound to its arguments). The session stays untrusted."));
+      root.append(box);
+    }
     root.append(make("label", "", "Arguments (redacted by GateZero)"));
     let args;
     try { args = JSON.stringify(a.arguments, null, 2); } catch (_) { args = "[unprintable]"; }

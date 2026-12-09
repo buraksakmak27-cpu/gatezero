@@ -11,6 +11,7 @@
  */
 import { z } from "zod";
 import { DETECTOR_NAMES } from "../audit/detectors.js";
+import { TaintLabelSchema } from "../ifc/session.js";
 import { MAX_GLOB_PATTERN_LENGTH } from "./glob.js";
 
 /** Path segments / record keys that must never be used as object keys. */
@@ -164,10 +165,37 @@ const ruleBase = {
   reason: z.string().min(1).max(512),
 };
 
+/** What happens when a call that needs a trusted context arrives from a tainted session. */
+export const OnTaintedSchema = z.enum(["deny", "require_approval"]);
+export type OnTainted = z.infer<typeof OnTaintedSchema>;
+
+/**
+ * Information Flow Control annotations (allow / require_approval rules only:
+ * a deny rule never lets anything through, so it has no flow to describe).
+ * - untrusted_source: the tool brings external, attacker-controllable data
+ *   into the agent's context (emails, web pages, issues). Running it taints
+ *   the session.
+ * - taint_labels: provenance labels recorded with the taint (e.g. external-email).
+ * - requires_trusted_context: the tool mutates state or sends data out; it is
+ *   structurally blocked once the session is tainted (see on_tainted).
+ * - read_only: with `isolate_untrusted_flow`, exempts the tool from the
+ *   trusted-context requirement (it neither mutates state nor egresses data).
+ * - on_tainted: deny (default, strict non-interference) or require_approval
+ *   (one-shot human declassification of exactly this call).
+ */
+const flowFields = {
+  untrusted_source: z.boolean().optional(),
+  taint_labels: z.array(TaintLabelSchema).min(1).max(16).optional(),
+  requires_trusted_context: z.boolean().optional(),
+  read_only: z.boolean().optional(),
+  on_tainted: OnTaintedSchema.optional(),
+};
+
 export const DenyRuleSchema = z.strictObject({ ...ruleBase, effect: z.literal("deny") });
-export const AllowRuleSchema = z.strictObject({ ...ruleBase, effect: z.literal("allow") });
+export const AllowRuleSchema = z.strictObject({ ...ruleBase, ...flowFields, effect: z.literal("allow") });
 export const ApprovalRuleSchema = z.strictObject({
   ...ruleBase,
+  ...flowFields,
   effect: z.literal("require_approval"),
   approval: ApprovalConfigSchema,
 });
@@ -431,10 +459,38 @@ export const PolicySchema = z
     audit: AuditConfigSchema.optional(),
     limits: LimitsSchema.optional(),
     budget: BudgetSchema.optional(),
+    /**
+     * Information Flow Control: once the session is tainted, EVERY tool needs a
+     * trusted context unless all of its matching rules are `read_only: true`
+     * (fail-closed: an unclassified tool counts as state-mutating / egress).
+     */
+    isolate_untrusted_flow: z.boolean().optional(),
+    /** Policy-wide default for rules without their own `on_tainted` (default "deny"). */
+    on_tainted: OnTaintedSchema.optional(),
   })
   .superRefine((policy, ctx) => {
     const seen = new Set<string>();
+    const isolated = policy.isolate_untrusted_flow === true;
     policy.rules.forEach((rule, index) => {
+      if (rule.effect !== "deny") {
+        if (rule.taint_labels !== undefined && rule.untrusted_source !== true) {
+          ctx.addIssue({ code: "custom", message: `Rule "${rule.id}": taint_labels requires untrusted_source: true`, path: ["rules", index, "taint_labels"] });
+        }
+        if (rule.read_only === true && rule.requires_trusted_context === true) {
+          ctx.addIssue({
+            code: "custom",
+            message: `Rule "${rule.id}": read_only and requires_trusted_context contradict each other`,
+            path: ["rules", index, "read_only"],
+          });
+        }
+        if (rule.on_tainted !== undefined && rule.requires_trusted_context !== true && !(isolated && rule.read_only !== true)) {
+          ctx.addIssue({
+            code: "custom",
+            message: `Rule "${rule.id}": on_tainted has no effect without requires_trusted_context: true (or isolate_untrusted_flow)`,
+            path: ["rules", index, "on_tainted"],
+          });
+        }
+      }
       if (seen.has(rule.id)) {
         ctx.addIssue({ code: "custom", message: `Duplicate rule id "${rule.id}"`, path: ["rules", index, "id"] });
       }

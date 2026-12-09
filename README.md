@@ -49,6 +49,7 @@ Agent ── X-GateZero-Proof (delegation chain + PoP signature) ──► count
 | Ed25519-signed audit logs, signed checkpoints, offline proof bundles | `keygen`, `checkpoint`, `verify-audit`, `export-proof`, `verify-proof` |
 | Portable, signed action receipts for every executed call | `verify-receipt` |
 | Two-sided trust network: counterparties verify agent requests (PoP, revocation, spend mandates) | `import … from "gatezero-core/verify"`, `npm run demo:network` |
+| Deterministic information flow control: structural prompt-injection isolation (session taint tracking) | `untrusted_source` / `requires_trusted_context` rules, `npm run demo:isolation` |
 | Hard budget envelopes and delegated spend mandates (integer minor units, two-phase reservation) | `budget:` policy block, `GET /budget`, console readout |
 | Multi-agent delegation chains with strict scope narrowing | `token mint`, `token delegate`, `token verify` |
 | Blast-radius circuit breaker, rate limits, global kill-switch | `kill-switch status / trip / reset` |
@@ -249,6 +250,37 @@ node dist/cli.js verify-proof --bundle proof.json --public-key ./keys/gatezero-s
 - **Checkpoints:** a signed checkpoint (`seq`, last hash, policy hash) stored outside the gateway host also detects truncation.
 - **Proof bundles:** `export-proof` refuses to export a log that does not verify. The resulting bundle can be checked offline by an auditor who only has the public key.
 
+## Prompt-Injection Isolation (Information Flow Control)
+
+GateZero can't tell whether a model obeyed instructions hidden in an email or a web page, and it doesn't try. Instead, it tracks **where data came from**, deterministically:
+
+1. Every agent session (MCP connection) starts with `integrity: "trusted"`.
+2. When a tool marked `untrusted_source` (reading email, web pages, public issues) returns output to the agent, the session becomes `integrity: "untrusted"`. GateZero records the provenance: tool, server, requestId, labels and time. This is one-way; only a new session starts clean.
+3. From then on, every tool marked `requires_trusted_context` is **structurally blocked** with `TAINT_VIOLATION`, even though its `allow` rule still matches. The tool is blocked because untrusted data could have steered the call, whatever its arguments look like.
+
+```yaml
+isolate_untrusted_flow: true   # after taint, every tool not marked read_only needs a trusted context
+on_tainted: deny               # default; or require_approval
+rules:
+  - { id: read-mail, effect: allow, server: workspace, tools: [read_email],
+      untrusted_source: true, taint_labels: [external-email], read_only: true, reason: Reading mail taints the session }
+  - { id: send-mail, effect: allow, server: workspace, tools: [send_email],
+      requires_trusted_context: true, reason: Egress only from a clean session }
+  - { id: file-issue, effect: allow, server: workspace, tools: [create_issue],
+      requires_trusted_context: true, on_tainted: require_approval, reason: A human releases each one }
+```
+
+- **`on_tainted: require_approval` (one-shot declassification):** the call is held for a human. The console and Slack show the taint provenance. Approving runs only that exact call (bound to the SHA-256 of its arguments, single-use). The session stays untrusted.
+- **Combined conservatively:** flags are combined over *all* matching rules. Any `untrusted_source` taints the session, and any `requires_trusted_context` applies. Under isolation, a tool is exempt only if *every* matching rule says `read_only`. `require_approval` applies only if every matching rule agrees. Rule order can never switch a check off.
+- **Evidence:** every audit entry carries `integrity`, plus `taintSources` once the session is tainted and `declassifiedBy` on a released call, all inside the hash chain. Action receipts carry the same claims, signed.
+- **Counterparties:** `createGateZeroVerifier({ ..., requireTrustedContext: true })` accepts a request only if its `X-GateZero-Proof` envelope carries a fresh, gateway-signed receipt that says `trusted`. The receipt (`createAgentProofHeader({ ..., contextReceipt })`) is bound into the PoP signature and must be signed by an active key in the issuer's registry. A tainted session gets `403 TAINTED_SESSION_REJECTED`.
+
+```bash
+npm run demo:isolation   # clean send → ALLOWED; read a poisoned email → the same send → BLOCKED; one-shot declassification
+```
+
+Template: [`policies/example-isolation.yaml`](policies/example-isolation.yaml).
+
 ## Portable Action Receipts
 
 With a signing key configured (`--signing-key-file` / `--signing-key-env`), every call that GateZero actually executes returns a signed **Action Receipt** in `_meta.gatezero.receipt`. This covers calls allowed by policy and calls approved by a human. A third party can check the receipt offline, with only the gateway's public key, without trusting the agent or contacting GateZero. That third party might be the API being called, an auditor, a customer or an insurer.
@@ -423,7 +455,7 @@ Only tool **names** are recorded, never argument values. `--passthrough` forward
 
 ## Security guarantees
 
-All guarantees are enforced in code and covered by the test suite (994 Vitest tests). It includes end-to-end tests that spawn the real CLI against real MCP servers over stdio and Streamable HTTP.
+All guarantees are enforced in code and covered by the test suite (1041 Vitest tests). It includes end-to-end tests that spawn the real CLI against real MCP servers over stdio and Streamable HTTP.
 
 | Guarantee | What it means | Where it's tested |
 |---|---|---|
@@ -431,6 +463,7 @@ All guarantees are enforced in code and covered by the test suite (994 Vitest te
 | **Deterministic policy** | Evaluation is a pure function: no LLM, no network, no clock, no user regex (ReDoS-safe glob and fixed operators). Precedence is `deny > require_approval > allow > default deny`. A decision typically takes 0.05–0.2 ms; CI asserts p95 < 5 ms on a 500-rule policy. | `tests/policy/evaluator.test.ts`, `performance.test.ts` |
 | **Zero-bypass credentials** | Secrets are resolved from env/files at startup and injected only into the downstream process env or the outbound HTTP headers. Responses and errors are scrubbed of credential values (raw, JSON-escaped, URL-encoded, base64) and secret patterns. | `tests/config/`, `tests/proxy/env-scrub.test.ts`, `tests/proxy/http-e2e.test.ts` |
 | **SHA-256 approval binding** | An approval is valid only for the same server + tool + SHA-256 of RFC 8785-canonical arguments, within its TTL, once. Comparisons are constant-time. Every approval channel (console, Slack, CLI) goes through the same store. | `tests/approval/`, `tests/proxy/e2e.test.ts` |
+| **Information flow control** | Session integrity is a one-way `trusted → untrusted` state set when an `untrusted_source` tool's output is returned to the agent. It is passed into the pure evaluator like the timestamp. Tools that need a trusted context are then denied (`TAINT_VIOLATION`) or released only by a hash-bound, single-use human declassification. | `tests/ifc/`, `tests/policy/ifc.test.ts`, `tests/verify/trusted-context.test.ts` |
 | **Tamper-evident audit log** | Every decision and event is appended as canonical JSON with `prevHash`/`entryHash`, redacted before hashing, and optionally Ed25519-signed. Signed checkpoints catch truncation, and proof bundles verify offline. | `tests/audit/` (every single-character edit is detected) |
 
 ## Current scope and roadmap
@@ -443,6 +476,7 @@ All guarantees are enforced in code and covered by the test suite (994 Vitest te
 - `gatezero serve` speaks plain HTTP. Terminate TLS in front of it for anything but loopback. All HTTP clients share one Bearer token.
 - Credential scrubbing catches exact values and common encodings, not arbitrary transformations (e.g. reversed or split across outputs).
 - GateZero enforces policy on tool calls. It does not detect prompt injection itself, and it does not sandbox the downstream server.
+- Taint is tracked per MCP session inside one gateway process. With one downstream server per process, an agent connected to two GateZero processes (e.g. mail and GitHub) has two independent taint states: put the untrusted source and the egress tools behind the same gateway. A context receipt attests the session as of its `issuedAt` (default freshness 300 s), so the agent runtime must attach its latest receipt.
 
 **v0.3 (planned)**
 - **Proof-of-Possession at the gateway too:** require the `X-GateZero-Proof` envelope (already enforced by `gatezero-core/verify` for counterparties) on `_meta.gatezero.delegation`.
@@ -457,6 +491,7 @@ npm test            # Vitest (unit + end-to-end)
 npm run build       # compile to dist/
 npm run demo        # prompt-injection demo
 npm run demo:network  # two-company trust network demo
+npm run demo:isolation  # information flow control / prompt-injection isolation demo
 ```
 
 Engineering and security invariants for contributors are listed in [`CLAUDE.md`](CLAUDE.md).

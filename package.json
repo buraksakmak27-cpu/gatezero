@@ -32,7 +32,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "demo": "tsx examples/prompt-injection-demo.ts",
-    "demo:network": "tsx examples/trust-network-demo.ts"
+    "demo:network": "tsx examples/trust-network-demo.ts",
+    "demo:isolation": "tsx examples/isolation-demo.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

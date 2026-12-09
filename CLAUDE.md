@@ -75,6 +75,7 @@ rejected, even if it makes a feature easier to build.
   - `src/verify/`   — counterparty trust network (`gatezero-core/verify`): Proof-of-Possession request envelope, `.well-known` key registry with revocation + SSRF-guarded discovery, replay-safe request verifier
   - `src/budget/`   — spend mandates & hard budget envelopes: exact integer minor-unit cost extraction (fail-closed), synchronous two-phase reserve/commit/release ledger
   - `src/receipts/` — Ed25519-signed portable action receipts (hashes only, never raw arguments/results) & offline verifier
+  - `src/ifc/`      — deterministic information flow control: per-session taint state machine (`trusted → untrusted`, one-way) & taint provenance schemas
 - Unit tests with **Vitest** for every module; security-relevant behavior (fail-closed
   paths, hash-chain verification, approval mismatch/expiry, redaction) must have
   explicit tests in `tests/`.

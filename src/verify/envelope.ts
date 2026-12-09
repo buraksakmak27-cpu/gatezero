@@ -11,6 +11,12 @@
  * useless for any other request (different method / URL / body), after the
  * freshness window, or a second time (nonce replay cache on the verifier).
  *
+ * Optional context attestation (IFC): `contextReceipt` is the gateway-signed
+ * ActionReceipt of the agent session's latest authorized call. It states
+ * whether the session is "trusted" or has ingested untrusted data. When
+ * present, its hash is covered by the PoP signature
+ * (`contextReceiptHash`), so it cannot be swapped onto another request.
+ *
  * Wire format: base64url(canonicalJson(envelope)). Parsing is size-capped and
  * fail-closed: anything unexpected is rejected, never "best-effort" accepted.
  */
@@ -20,6 +26,7 @@ import { z } from "zod";
 import { SIGNATURE_PATTERN, type SigningKey } from "../audit/signing.js";
 import { DelegationTokenSchema, MAX_CHAIN_LENGTH, hashToken, type DelegationToken } from "../delegation/token.js";
 import { canonicalJson, sha256Hex } from "../utils/canonical.js";
+import { ActionReceiptSchema, receiptHash, type ActionReceipt } from "../receipts/receipt.js";
 
 export const POP_DOMAIN = "gatezero-pop-v1\n";
 export const PROTOCOL_VERSION = "1.0";
@@ -60,6 +67,8 @@ export const AgentProofEnvelopeSchema = z.strictObject({
   issuerDomain: IssuerDomainSchema,
   delegationChain: z.array(DelegationTokenSchema).min(1).max(MAX_CHAIN_LENGTH),
   pop: PopSchema,
+  /** Gateway-signed receipt attesting the agent session's integrity (IFC). */
+  contextReceipt: ActionReceiptSchema.optional(),
 });
 
 export type AgentProofEnvelope = z.infer<typeof AgentProofEnvelopeSchema>;
@@ -90,8 +99,13 @@ export function hashBody(body: string | Uint8Array | undefined): string {
   return sha256Hex(body === undefined ? "" : body);
 }
 
-/** The exact bytes the leaf key signs. */
-export function popSigningInput(pop: Omit<ProofOfPossession, "signature">, leafTokenHash: string): Buffer {
+/** sha256 of the context receipt, as covered by the PoP signature. */
+export function contextReceiptHash(receipt: ActionReceipt): string {
+  return receiptHash(receipt);
+}
+
+/** The exact bytes the leaf key signs. `contextReceiptHash` is included only when a context receipt is attached. */
+export function popSigningInput(pop: Omit<ProofOfPossession, "signature">, leafTokenHash: string, contextReceiptHashHex?: string): Buffer {
   return Buffer.from(
     POP_DOMAIN +
       canonicalJson({
@@ -101,6 +115,7 @@ export function popSigningInput(pop: Omit<ProofOfPossession, "signature">, leafT
         timestamp: pop.timestamp,
         nonce: pop.nonce,
         leafTokenHash,
+        ...(contextReceiptHashHex !== undefined ? { contextReceiptHash: contextReceiptHashHex } : {}),
       }),
     "utf8",
   );
@@ -118,6 +133,12 @@ export interface CreateAgentProofParams {
   /** Raw request body exactly as it will be sent. */
   readonly body?: string | Uint8Array;
   readonly now?: Date;
+  /**
+   * The ActionReceipt (`_meta.gatezero.receipt`) of the session's latest
+   * gateway-authorized call: attests the session's integrity to counterparties
+   * that set `requireTrustedContext`.
+   */
+  readonly contextReceipt?: ActionReceipt;
 }
 
 /**
@@ -145,6 +166,13 @@ export function createAgentProofHeader(params: CreateAgentProofParams): string {
     throw new ProofEnvelopeError("leafPrivateKey does not match the leaf token's subjectPublicKeyPem");
   }
 
+  let contextReceipt: ActionReceipt | undefined;
+  if (params.contextReceipt !== undefined) {
+    const parsedReceipt = ActionReceiptSchema.safeParse(params.contextReceipt);
+    if (!parsedReceipt.success) throw new ProofEnvelopeError("contextReceipt is not a valid GateZero action receipt");
+    contextReceipt = parsedReceipt.data;
+  }
+
   const nowMs = (params.now ?? new Date()).getTime();
   if (!Number.isFinite(nowMs)) throw new ProofEnvelopeError("invalid `now`");
   const unsigned = {
@@ -154,12 +182,14 @@ export function createAgentProofHeader(params: CreateAgentProofParams): string {
     timestamp: Math.floor(nowMs / 1000),
     nonce: randomBytes(16).toString("base64url"),
   };
-  const signature = sign(null, popSigningInput(unsigned, hashToken(leaf)), privateKey).toString("base64url");
+  const bound = contextReceipt !== undefined ? contextReceiptHash(contextReceipt) : undefined;
+  const signature = sign(null, popSigningInput(unsigned, hashToken(leaf), bound), privateKey).toString("base64url");
   const envelope = AgentProofEnvelopeSchema.parse({
     protocolVersion: PROTOCOL_VERSION,
     issuerDomain: issuerDomain.data,
     delegationChain: chain.data,
     pop: { ...unsigned, signature },
+    ...(contextReceipt !== undefined ? { contextReceipt } : {}),
   });
   const header = Buffer.from(canonicalJson(envelope), "utf8").toString("base64url");
   if (header.length > MAX_PROOF_HEADER_BYTES) throw new ProofEnvelopeError(`proof header exceeds ${MAX_PROOF_HEADER_BYTES} bytes`);

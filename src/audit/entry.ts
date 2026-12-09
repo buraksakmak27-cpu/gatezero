@@ -5,6 +5,7 @@
 import { z } from "zod";
 import { canonicalJson, sha256Hex } from "../utils/canonical.js";
 import { KEY_ID_PATTERN, SIGNATURE_PATTERN } from "./signing.js";
+import { SessionIntegritySchema, TaintSourcesSchema } from "../ifc/session.js";
 
 export const GENESIS_HASH = "0".repeat(64);
 
@@ -58,6 +59,12 @@ export const AuditEventSchema = z.strictObject({
       currency: z.string().regex(/^[A-Z]{3}$/),
     })
     .optional(),
+  /** IFC: integrity of the agent session when this entry was written. */
+  integrity: SessionIntegritySchema.optional(),
+  /** IFC: provenance of the taint (which untrusted tool calls made the session untrusted). */
+  taintSources: TaintSourcesSchema.optional(),
+  /** IFC: approver who declassified this one call from a tainted session. */
+  declassifiedBy: z.string().min(1).max(256).optional(),
 });
 
 export const AuditEntrySchema = z.strictObject({

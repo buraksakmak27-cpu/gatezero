@@ -19,6 +19,16 @@
  * audited); it never overrides a policy deny or skips an approval. It is
  * re-verified after a human approval, since it may expire during the wait.
  *
+ * Information Flow Control (IFC): every MCP session has a SessionTaint that
+ * starts "trusted". When a tool classified `untrusted_source` has been called
+ * downstream, the session turns "untrusted" (one-way) BEFORE its output is
+ * returned to the agent. The integrity goes into the policy context, so a
+ * tool that `requires_trusted_context` is then denied (TAINT_VIOLATION) or
+ * escalated to a one-shot human declassification (the approval request
+ * carries the taint provenance; approving releases only that exact,
+ * hash-bound call and leaves the session untrusted). Every audit entry and
+ * receipt records the session's integrity and taint provenance.
+ *
  * Fail-closed: any audit write failure or unexpected error returns an
  * isError result and the call is never forwarded.
  */
@@ -42,6 +52,7 @@ import { verifyDelegationChain } from "../delegation/verifier.js";
 import { CircuitBreaker, type BreakerEvent } from "../limits/breaker.js";
 import { BudgetLedger, formatMinor, type MandateLimit } from "../budget/ledger.js";
 import { evaluatePolicy, type PolicyDecision } from "../policy/evaluator.js";
+import { SessionTaint } from "../ifc/session.js";
 import type { LoadedPolicy } from "../policy/loader.js";
 import type { DownstreamTools } from "./downstream.js";
 import { createResponseScrubber, type Scrubber } from "./scrub.js";
@@ -61,7 +72,7 @@ interface AuditLink {
   readonly entryHash: string;
 }
 
-type AuditFn = (eventType: AuditEvent["eventType"], reason: string) => Promise<AuditLink | undefined>;
+type AuditFn = (eventType: AuditEvent["eventType"], reason: string, extra?: { readonly declassifiedBy?: string }) => Promise<AuditLink | undefined>;
 
 /** Everything a receipt needs besides the call itself. */
 interface ReceiptContext {
@@ -72,7 +83,14 @@ interface ReceiptContext {
   /** Budget reservation to commit once the downstream call has been attempted. */
   readonly spend?: Spend | undefined;
   readonly reservationId?: string | undefined;
+  /** Taint state of the calling session (tainted here if the tool is an untrusted source). */
+  readonly session: SessionTaint;
+  /** Approver who declassified this call out of a tainted session. */
+  readonly declassifiedBy?: string | undefined;
 }
+
+/** Per-call state #enforce threads through to forwarding and receipts. */
+type CallState = Omit<ReceiptContext, "decision" | "approval" | "declassifiedBy">;
 
 export interface GatewayOptions {
   readonly loaded: LoadedPolicy;
@@ -154,6 +172,12 @@ export interface CallContext {
    * `undefined` = the call carried none.
    */
   readonly delegation?: unknown;
+  /**
+   * Taint state of the agent session making the call (IFC). One per MCP
+   * session (`createGatewayServer` creates it). Calls without one share the
+   * gateway's default session, which is the conservative choice.
+   */
+  readonly session?: SessionTaint | undefined;
 }
 
 export const DEFAULT_APPROVAL_PROGRESS_INTERVAL_MS = 10_000;
@@ -182,6 +206,7 @@ export class Gateway {
   readonly #breaker: CircuitBreaker;
   readonly #receiptSigner: SigningKey | undefined;
   readonly #ledger: BudgetLedger | undefined;
+  readonly #defaultSession = new SessionTaint();
 
   constructor(options: GatewayOptions) {
     this.#o = options;
@@ -212,6 +237,7 @@ export class Gateway {
     const requestId = randomUUID();
     const tool = typeof params.name === "string" ? params.name : "";
     const args: Record<string, unknown> = params.arguments ?? {};
+    const session = ctx.session ?? this.#defaultSession;
     const base = {
       requestId,
       server: this.#o.serverId,
@@ -236,6 +262,7 @@ export class Gateway {
           matchedRuleId: null,
           reason: `${gate.code}: ${gate.reason}`,
           arguments: redactedArgs,
+          ...ifcFields(session),
         });
         return deniedResult(`GateZero denied this tool call (${gate.code}): ${gate.reason}.${retry} requestId: ${requestId}`);
       }
@@ -255,6 +282,7 @@ export class Gateway {
           matchedRuleId: null,
           reason: delegation.reason,
           arguments: redactedArgs,
+          ...ifcFields(session),
         });
         return deniedResult(`GateZero denied this tool call: ${delegation.reason}. requestId: ${requestId}`);
       }
@@ -273,6 +301,7 @@ export class Gateway {
           timestamp: this.#now().toISOString(),
           ...(effectiveCtx.agentId ? { agentId: effectiveCtx.agentId } : {}),
           ...(effectiveCtx.userId ? { userId: effectiveCtx.userId } : {}),
+          integrity: session.integrity,
         },
       );
 
@@ -283,7 +312,8 @@ export class Gateway {
       this.#breaker.recordDecision(decision.effect, tool);
       const spend = budgetGate.kind === "unmetered" ? undefined : budgetGate.spend;
       const reservationId = budgetGate.kind === "reserved" ? budgetGate.reservationId : undefined;
-      const audit: AuditFn = (eventType, reason) =>
+      // IFC fields are read live: an entry always shows the session as it is when written.
+      const audit: AuditFn = (eventType, reason, extra) =>
         this.#audit({
           ...auditBase,
           eventType,
@@ -294,12 +324,14 @@ export class Gateway {
           arguments: redactedArgs,
           evaluationMs: decision.evaluationMs,
           ...(spend !== undefined ? { spend } : {}),
+          ...ifcFields(session),
+          ...(extra?.declassifiedBy !== undefined ? { declassifiedBy: extra.declassifiedBy } : {}),
         });
 
       try {
         // Audit BEFORE acting. No audit, no action.
         await audit("decision", decision.reason);
-        return await this.#enforce(decision, tool, args, redactedArgs, audit, effectiveCtx, requestId, summary, spend, reservationId);
+        return await this.#enforce(decision, tool, args, redactedArgs, audit, effectiveCtx, { requestId, delegation: summary, spend, reservationId, session });
       } finally {
         // Denied, expired, cancelled or failed before execution: give the budget back.
         // (No-op if #forward already committed it.)
@@ -319,6 +351,7 @@ export class Gateway {
           effect: "deny",
           reason: `Gateway error (fail-closed): ${this.#scrub.text(errorMessage(err)).slice(0, 500)}`,
           arguments: redactedArgs,
+          ...ifcFields(session),
         });
       } catch {
         // best effort
@@ -334,11 +367,9 @@ export class Gateway {
     redactedArgs: unknown,
     audit: AuditFn,
     ctx: CallContext,
-    requestId: string,
-    delegation: DelegationSummary | undefined,
-    spend: Spend | undefined,
-    reservationId: string | undefined,
+    state: CallState,
   ): Promise<CallToolResult> {
+    const { requestId, spend, session } = state;
     switch (decision.effect) {
       case "deny": {
         const rule = decision.matchedRuleId ?? "default";
@@ -346,10 +377,12 @@ export class Gateway {
       }
 
       case "allow":
-        return this.#forward(tool, args, audit, ctx, { requestId, decision, delegation, spend, reservationId });
+        return this.#forward(tool, args, audit, ctx, { ...state, decision });
 
       case "require_approval": {
         const ttlSeconds = decision.approvalConfig.ttl_seconds;
+        // IFC: a call released from a tainted session shows the approver where the untrusted data came from.
+        const declassifying = decision.flow?.taint === "declassification";
         const request = this.#o.approvals.createRequest({
           server: this.#o.serverId,
           tool,
@@ -361,6 +394,7 @@ export class Gateway {
           agentId: clip(ctx.agentId),
           userId: clip(ctx.userId),
           ...(spend !== undefined ? { spend } : {}),
+          ...(declassifying ? { declassification: { taintSources: [...session.snapshot().taintSources] } } : {}),
         });
         const { approvalId } = request;
         await audit("approval_requested", `Approval requested (approvalId=${approvalId}, ttl=${ttlSeconds}s): ${decision.reason}`);
@@ -407,14 +441,19 @@ export class Gateway {
                 return deniedResult(`GateZero denied this tool call: ${recheck.reason} (after approval ${approvalId}).`);
               }
             }
-            await audit("approval_granted", `Approved by ${approver} (approvalId=${approvalId})`);
+            const declassifiedBy = declassifying ? approver : undefined;
+            await audit(
+              "approval_granted",
+              declassifying
+                ? `Declassified by ${approver} (approvalId=${approvalId}): one-shot release of this exact call from a tainted session; the session stays untrusted`
+                : `Approved by ${approver} (approvalId=${approvalId})`,
+              { ...(declassifiedBy !== undefined ? { declassifiedBy } : {}) },
+            );
             const decidedAt = consumed.approval.decision?.decidedAt;
             return this.#forward(tool, args, audit, ctx, {
-              requestId,
+              ...state,
               decision,
-              delegation,
-              spend,
-              reservationId,
+              declassifiedBy,
               approval: {
                 approvalId,
                 approverId: approver,
@@ -454,10 +493,25 @@ export class Gateway {
       result = deniedResult(`Downstream tool call failed: ${message}`);
       auditReason = `Downstream call failed: ${message.slice(0, 500)}`;
     }
+    // IFC: whatever an untrusted source returned (even an error text) is about to
+    // enter the agent's context. Taint the session BEFORE the agent can see it.
+    const flow = receiptCtx.decision.flow;
+    if (flow?.untrustedSource === true) {
+      receiptCtx.session.taint({
+        tool: tool.slice(0, MAX_FIELD),
+        server: this.#o.serverId,
+        requestId: receiptCtx.requestId,
+        labels: [...flow.taintLabels],
+        timestamp: this.#now().toISOString(),
+      });
+      auditReason += `; session integrity -> untrusted (untrusted source${flow.taintLabels.length > 0 ? `: ${flow.taintLabels.join(", ")}` : ""})`;
+    }
     // The downstream call was attempted: the money may have moved, so the spend counts.
     if (receiptCtx.reservationId !== undefined) this.#ledger?.commit(receiptCtx.reservationId);
     // If the outcome cannot be audited, the agent does not receive it.
-    const link = await audit("execution_result", auditReason);
+    const link = await audit("execution_result", auditReason, {
+      ...(receiptCtx.declassifiedBy !== undefined ? { declassifiedBy: receiptCtx.declassifiedBy } : {}),
+    });
     return this.#attachReceipt(result, tool, args, link, receiptCtx);
   }
 
@@ -496,6 +550,9 @@ export class Gateway {
               }
             : {}),
           ...(ctx.spend !== undefined ? { spend: { amountMinor: ctx.spend.amountMinor, currency: ctx.spend.currency } } : {}),
+          // Integrity of the session as the agent holds this result (after this call's own output).
+          ...ifcFields(ctx.session),
+          ...(ctx.declassifiedBy !== undefined ? { declassifiedBy: ctx.declassifiedBy } : {}),
           auditSeq: link.seq,
           auditEntryHash: link.entryHash,
         },
@@ -545,6 +602,7 @@ export class Gateway {
         policyHash: decision.policyHash,
         evaluationMs: decision.evaluationMs,
         approvalConfig: { ttl_seconds: this.#ledger?.approvalTtlSeconds ?? 300, single_use: true },
+        ...(decision.flow !== undefined ? { flow: decision.flow } : {}),
       };
     }
     return decision;
@@ -655,6 +713,12 @@ export class Gateway {
   }
 }
 
+/** IFC fields for an audit entry: the session's integrity, plus provenance once it is tainted. */
+function ifcFields(session: SessionTaint): Pick<AuditEvent, "integrity" | "taintSources"> {
+  const snap = session.snapshot();
+  return snap.integrity === "untrusted" ? { integrity: snap.integrity, taintSources: [...snap.taintSources] } : { integrity: snap.integrity };
+}
+
 /** Remove any `_meta.gatezero` a downstream server put in its result (only GateZero may set it). */
 function withoutGatezeroMeta(result: CallToolResult): CallToolResult {
   const meta = result._meta;
@@ -680,6 +744,8 @@ export function delegationFromMeta(meta: unknown): { readonly present: boolean; 
 /** Wrap a Gateway in an MCP server exposing only `tools` (list + call). */
 export function createGatewayServer(gateway: Gateway, info = { name: "gatezero", version: VERSION }): Server {
   const server = new Server(info, { capabilities: { tools: {} } });
+  // One taint state per MCP session: it starts trusted and never becomes trusted again.
+  const session = new SessionTaint();
   server.setRequestHandler(ListToolsRequestSchema, (request, extra) => gateway.listTools(request.params, extra.signal));
   server.setRequestHandler(CallToolRequestSchema, (request, extra) => {
     const progressToken = request.params._meta?.progressToken;
@@ -693,6 +759,7 @@ export function createGatewayServer(gateway: Gateway, info = { name: "gatezero",
       signal: extra.signal,
       agentId: server.getClientVersion()?.name,
       reportProgress,
+      session,
       ...(delegation.present ? { delegation: delegation.chain } : {}),
     });
   });

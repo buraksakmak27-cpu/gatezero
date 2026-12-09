@@ -194,6 +194,7 @@ export function presentApproval(view: ApprovalView): Record<string, unknown> {
     createdAt: new Date(view.createdAt).toISOString(),
     expiresAt: new Date(view.expiresAt).toISOString(),
     decision: view.decision === undefined ? undefined : { ...view.decision, decidedAt: new Date(view.decision.decidedAt).toISOString() },
+    ...(view.declassification !== undefined ? { declassification: view.declassification } : {}),
   };
 }
 

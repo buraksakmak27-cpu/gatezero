@@ -78,6 +78,19 @@ function formatArguments(value: unknown): string {
   return json;
 }
 
+/** IFC: where the session's untrusted data came from (names and ids only). */
+function declassificationText(declassification: NonNullable<ApprovalView["declassification"]>): string {
+  const sources = declassification.taintSources.slice(0, 10).map((s) => {
+    const labels = s.labels.length > 0 ? ` [${escapeSlack(s.labels.join(", "))}]` : "";
+    return `• \`${codeSafe(clip(`${s.server}/${s.tool}`, FIELD_LIMIT))}\`${labels} at ${escapeSlack(s.timestamp)}`;
+  });
+  return [
+    "*:warning: One-shot declassification*: this agent session has ingested untrusted data from",
+    ...sources,
+    "Approving releases ONLY this exact call; the session stays untrusted.",
+  ].join("\n");
+}
+
 export function buildSlackApprovalMessage(view: ApprovalView, options: SlackNotifierOptions): SlackMessage {
   const command = options.command ?? "gatezero";
   const tokenEnv = options.tokenEnv ?? "GATEZERO_APPROVAL_TOKEN";
@@ -103,6 +116,7 @@ export function buildSlackApprovalMessage(view: ApprovalView, options: SlackNoti
       { type: "header", text: { type: "plain_text", text: clip(`Approval needed: ${target}`, HEADER_LIMIT), emoji: false } },
       { type: "section", fields },
       { type: "section", text: mrkdwn(`*Reason*\n${escapeSlack(clip(view.reason, 1000))}`) },
+      ...(view.declassification !== undefined ? [{ type: "section", text: mrkdwn(declassificationText(view.declassification)) }] : []),
       { type: "section", text: mrkdwn(`*Arguments* (redacted by GateZero)\n\`\`\`${codeSafe(formatArguments(view.redactedArguments))}\`\`\``) },
       ...(options.interactive === true
         ? [

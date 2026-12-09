@@ -14,6 +14,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { canonicalJson, sha256Hex } from "../utils/canonical.js";
+import { TaintSourcesSchema, type TaintSource } from "../ifc/session.js";
 
 export type ApprovalStatus = "pending" | "approved" | "denied" | "expired" | "consumed" | "revoked";
 export type WaitOutcome = "approved" | "denied" | "expired";
@@ -45,6 +46,16 @@ export interface ApprovalView {
   readonly consumedAt?: number | undefined;
   /** Cost of a metered call (integer minor units), shown to approvers. */
   readonly spend?: ApprovalSpend | undefined;
+  /**
+   * IFC one-shot declassification: the call comes from a tainted session and
+   * needs a trusted context. Lists where the untrusted data came from, so the
+   * approver can judge whether it could have steered this call.
+   */
+  readonly declassification?: ApprovalDeclassification | undefined;
+}
+
+export interface ApprovalDeclassification {
+  readonly taintSources: readonly TaintSource[];
 }
 
 export interface ApprovalSpend {
@@ -81,6 +92,7 @@ export interface CreateApprovalInput {
   readonly agentId?: string | undefined;
   readonly userId?: string | undefined;
   readonly spend?: ApprovalSpend | undefined;
+  readonly declassification?: ApprovalDeclassification | undefined;
 }
 
 export interface DecideInput {
@@ -143,6 +155,7 @@ const CreateInputSchema = z.strictObject({
       currency: z.string().regex(/^[A-Z]{3}$/),
     })
     .optional(),
+  declassification: z.strictObject({ taintSources: TaintSourcesSchema.min(1) }).optional(),
 });
 const DecideInputSchema = z.strictObject({
   decision: z.enum(["approve", "deny"]),
@@ -161,6 +174,7 @@ interface MutableApproval {
   readonly agentId?: string | undefined;
   readonly userId?: string | undefined;
   readonly spend?: ApprovalSpend | undefined;
+  readonly declassification?: ApprovalDeclassification | undefined;
   readonly createdAt: number;
   readonly expiresAt: number;
   status: ApprovalStatus;
@@ -241,6 +255,7 @@ export class ApprovalStore {
       agentId: valid.agentId,
       userId: valid.userId,
       ...(valid.spend !== undefined ? { spend: Object.freeze({ ...valid.spend }) } : {}),
+      ...(valid.declassification !== undefined ? { declassification: deepFreeze(structuredClone(valid.declassification)) } : {}),
       createdAt: now,
       expiresAt: now + valid.ttlSeconds * 1000,
       status: "pending",
@@ -473,6 +488,7 @@ export class ApprovalStore {
       decision: r.decision,
       consumedAt: r.consumedAt,
       ...(r.spend !== undefined ? { spend: r.spend } : {}),
+      ...(r.declassification !== undefined ? { declassification: r.declassification } : {}),
     });
   }
 

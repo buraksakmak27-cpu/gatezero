@@ -13,17 +13,23 @@
  *      and covers (server, tool)                                            -> 401 (403 if only the scope is wrong)
  *   4. Proof-of-Possession: the leaf key signed THIS method + target + body,
  *      the timestamp is fresh, and the nonce was never seen                 -> 401
- *   5. the spend mandates on the chain cover the transaction (if priced)    -> 403
+ *   5. context attestation (IFC), if a context receipt is attached or
+ *      `requireTrustedContext` is set: the gateway-signed receipt verifies
+ *      against the issuer's active keys, is fresh, belongs to the same
+ *      principal, and (if required) says the session is "trusted"          -> 401 / 403 TAINTED_SESSION_REJECTED
+ *   6. the spend mandates on the chain cover the transaction (if priced)    -> 403
  *
  * Pure apart from the registry lookup and the in-memory replay cache.
  */
 
 import { timingSafeEqual, verify } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { loadPublicKey } from "../audit/signing.js";
+import { loadPublicKey, type PublicVerificationKey } from "../audit/signing.js";
 import { hashToken } from "../delegation/token.js";
 import { verifyDelegationChain, type DelegationMandate } from "../delegation/verifier.js";
-import { PROOF_HEADER, hashBody, normalizeTarget, parseAgentProofHeader, popSigningInput } from "./envelope.js";
+import { PROOF_HEADER, contextReceiptHash, hashBody, normalizeTarget, parseAgentProofHeader, popSigningInput } from "./envelope.js";
+import { verifyActionReceipt, type ActionReceipt } from "../receipts/receipt.js";
+import type { SessionIntegrity, TaintSource } from "../ifc/session.js";
 import type { TrustRegistry } from "./registry.js";
 
 export type VerifyFailureCode =
@@ -42,7 +48,23 @@ export type VerifyFailureCode =
   | "REPLAY_CACHE_FULL"
   | "INVALID_SPEND_REQUEST"
   | "SPEND_MANDATE_MISSING"
-  | "SPEND_MANDATE_EXCEEDED";
+  | "SPEND_MANDATE_EXCEEDED"
+  | "CONTEXT_RECEIPT_MISSING"
+  | "INVALID_CONTEXT_RECEIPT"
+  | "CONTEXT_RECEIPT_STALE"
+  | "TAINTED_SESSION_REJECTED";
+
+/** The agent session's integrity, as attested by its gateway (IFC). */
+export interface VerifiedSessionContext {
+  readonly receiptId: string;
+  /** Absent only for pre-IFC receipts (never accepted when `requireTrustedContext` is set). */
+  readonly integrity?: SessionIntegrity;
+  readonly taintSources: readonly TaintSource[];
+  readonly declassifiedBy?: string;
+  /** Gateway key that signed the receipt. */
+  readonly keyId: string;
+  readonly issuedAt: string;
+}
 
 export interface VerifiedAgentIdentity {
   readonly issuerDomain: string;
@@ -56,6 +78,8 @@ export interface VerifiedAgentIdentity {
   /** Root key that minted the chain. */
   readonly keyId: string;
   readonly nonce: string;
+  /** Present when the request carried a (verified) context receipt. */
+  readonly context?: VerifiedSessionContext;
 }
 
 export type VerifyRequestResult =
@@ -90,6 +114,17 @@ export interface GateZeroVerifierOptions {
    * refused by default (SPEND_MANDATE_MISSING). Set true to accept it.
    */
   readonly allowUnbudgetedSpend?: boolean;
+  /**
+   * IFC: only accept requests whose envelope carries a gateway-signed context
+   * receipt saying the agent session is "trusted" (it has not ingested
+   * untrusted data). Tainted sessions get 403 TAINTED_SESSION_REJECTED, a
+   * missing receipt 403 CONTEXT_RECEIPT_MISSING. The receipt must be signed by
+   * one of the issuer's ACTIVE registry keys (publish the gateway's receipt key
+   * there). Default false (an attached receipt is still verified).
+   */
+  readonly requireTrustedContext?: boolean;
+  /** Maximum age of a context receipt (`issuedAt`), in seconds. Default 300, max 3600. */
+  readonly maxContextAgeSeconds?: number;
   readonly clock?: () => Date;
 }
 
@@ -108,6 +143,9 @@ export function createGateZeroVerifier(options: GateZeroVerifierOptions): GateZe
   const maxNonces = options.maxNonces ?? 100_000;
   if (!Number.isInteger(maxNonces) || maxNonces < 1) throw new RangeError("maxNonces must be a positive integer");
   if (typeof options.server !== "string" || options.server.length === 0) throw new TypeError("server is required");
+  const maxContextAge = options.maxContextAgeSeconds ?? 300;
+  if (!Number.isInteger(maxContextAge) || maxContextAge < 1 || maxContextAge > 3600) throw new RangeError("maxContextAgeSeconds must be an integer in [1, 3600]");
+  const requireTrustedContext = options.requireTrustedContext === true;
   const clock = options.clock ?? (() => new Date());
 
   /** key -> expiry (ms). Insertion order == expiry order (constant TTL), so pruning stops at the first live entry. */
@@ -125,7 +163,7 @@ export function createGateZeroVerifier(options: GateZeroVerifierOptions): GateZe
       if (input.header === undefined || input.header === "") return fail(401, "MISSING_PROOF", "missing X-GateZero-Proof header");
       const parsed = parseAgentProofHeader(input.header);
       if (!parsed.ok) return fail(401, "INVALID_PROOF", parsed.reason);
-      const { issuerDomain, delegationChain: chain, pop } = parsed.envelope;
+      const { issuerDomain, delegationChain: chain, pop, contextReceipt } = parsed.envelope;
       const root = chain[0];
       const leaf = chain[chain.length - 1];
       if (root === undefined || leaf === undefined) return fail(401, "INVALID_PROOF", "empty delegation chain");
@@ -153,7 +191,8 @@ export function createGateZeroVerifier(options: GateZeroVerifierOptions): GateZe
       const { signature, ...unsigned } = pop;
       const leafKey = loadPublicKey(leaf.subjectPublicKeyPem);
       const sigBytes = Buffer.from(signature, "base64url");
-      if (sigBytes.length !== 64 || !verify(null, popSigningInput(unsigned, hashToken(leaf)), leafKey.publicKey, sigBytes)) {
+      const boundReceipt = contextReceipt !== undefined ? contextReceiptHash(contextReceipt) : undefined;
+      if (sigBytes.length !== 64 || !verify(null, popSigningInput(unsigned, hashToken(leaf), boundReceipt), leafKey.publicKey, sigBytes)) {
         return fail(401, "POP_INVALID_SIGNATURE", "the proof is not signed by the leaf agent's key");
       }
       if (pop.method !== input.method.toUpperCase()) return fail(401, "POP_MISMATCH", "the proof was made for a different HTTP method");
@@ -173,7 +212,18 @@ export function createGateZeroVerifier(options: GateZeroVerifierOptions): GateZe
       // Remember for as long as the timestamp could still pass the window.
       nonces.set(nonceKey, nowMs + 2 * maxAge * 1000 + 1000);
 
-      // 5. Spend mandates.
+      // 5. Context attestation (IFC).
+      const context = checkContext(contextReceipt, {
+        activeKeys: issuer.activeKeys,
+        revokedKeyIds: issuer.revokedKeyIds,
+        rootPrincipal: chainResult.rootPrincipal,
+        nowMs,
+        maxAgeMs: maxContextAge * 1000,
+        required: requireTrustedContext,
+      });
+      if (!context.ok) return context.failure;
+
+      // 6. Spend mandates.
       const spend = checkSpend(input, chainResult.mandates, options.allowUnbudgetedSpend === true);
       if (spend !== null) return spend;
 
@@ -189,6 +239,7 @@ export function createGateZeroVerifier(options: GateZeroVerifierOptions): GateZe
           ...(budget !== undefined ? { budget } : {}),
           keyId: root.keyId,
           nonce: pop.nonce,
+          ...(context.context !== undefined ? { context: context.context } : {}),
         }),
       };
     } catch {
@@ -202,6 +253,67 @@ export function createGateZeroVerifier(options: GateZeroVerifierOptions): GateZe
     get replayCacheSize() {
       return nonces.size;
     },
+  };
+}
+
+interface ContextCheckInput {
+  readonly activeKeys: readonly PublicVerificationKey[];
+  readonly revokedKeyIds: ReadonlySet<string>;
+  readonly rootPrincipal: string;
+  readonly nowMs: number;
+  readonly maxAgeMs: number;
+  readonly required: boolean;
+}
+
+type ContextCheck =
+  | { readonly ok: true; readonly context: VerifiedSessionContext | undefined }
+  | { readonly ok: false; readonly failure: VerifyRequestResult };
+
+/**
+ * Verify the attached context receipt (if any). A receipt that is attached
+ * but invalid is always refused, even when no trusted context is required:
+ * a forged attestation is never silently ignored.
+ */
+function checkContext(receipt: ActionReceipt | undefined, input: ContextCheckInput): ContextCheck {
+  const refuse = (statusCode: 401 | 403, code: VerifyFailureCode, reason: string): ContextCheck => ({ ok: false, failure: fail(statusCode, code, reason) });
+  if (receipt === undefined) {
+    return input.required
+      ? refuse(403, "CONTEXT_RECEIPT_MISSING", "a trusted agent context is required, but the request carries no gateway context receipt")
+      : { ok: true, context: undefined };
+  }
+  if (input.revokedKeyIds.has(receipt.keyId)) return refuse(401, "INVALID_CONTEXT_RECEIPT", `context receipt key ${receipt.keyId} has been revoked`);
+  const key = input.activeKeys.find((k) => k.keyId === receipt.keyId);
+  if (key === undefined) return refuse(401, "INVALID_CONTEXT_RECEIPT", `context receipt key ${receipt.keyId} is not an active key of the issuer`);
+  const verified = verifyActionReceipt(receipt, { publicKeyPem: key });
+  if (!verified.ok) return refuse(401, "INVALID_CONTEXT_RECEIPT", `context receipt: ${verified.reason}`);
+  const issuedMs = Date.parse(receipt.issuedAt);
+  if (!Number.isFinite(issuedMs) || input.nowMs - issuedMs > input.maxAgeMs || issuedMs - input.nowMs > 60_000) {
+    return refuse(401, "CONTEXT_RECEIPT_STALE", `context receipt was issued at ${receipt.issuedAt}, outside the ${input.maxAgeMs / 1000}s window`);
+  }
+  if (receipt.delegation !== undefined && receipt.delegation.rootPrincipal !== input.rootPrincipal) {
+    return refuse(401, "INVALID_CONTEXT_RECEIPT", "context receipt belongs to a different principal than the delegation chain");
+  }
+  const taintSources = receipt.taintSources ?? [];
+  if (input.required && receipt.integrity !== "trusted") {
+    const from = taintSources.map((s) => `${s.server}/${s.tool}`).slice(0, 5).join(", ");
+    return refuse(
+      403,
+      "TAINTED_SESSION_REJECTED",
+      receipt.integrity === undefined
+        ? "the context receipt does not attest session integrity (pre-IFC gateway)"
+        : `the agent session has ingested untrusted data${from !== "" ? ` (from ${from})` : ""}${receipt.declassifiedBy !== undefined ? `; declassified by ${receipt.declassifiedBy} for one call only` : ""}`,
+    );
+  }
+  return {
+    ok: true,
+    context: Object.freeze({
+      receiptId: receipt.receiptId,
+      ...(receipt.integrity !== undefined ? { integrity: receipt.integrity } : {}),
+      taintSources,
+      ...(receipt.declassifiedBy !== undefined ? { declassifiedBy: receipt.declassifiedBy } : {}),
+      keyId: receipt.keyId,
+      issuedAt: receipt.issuedAt,
+    }),
   };
 }
 

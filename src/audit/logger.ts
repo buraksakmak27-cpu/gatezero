@@ -254,6 +254,9 @@ export class AuditLogger {
             },
           }
         : {}),
+      ...(valid.accountability !== undefined
+        ? { accountability: { ...valid.accountability, owner: redactText(valid.accountability.owner, this.#redaction) } }
+        : {}),
       seq: this.#seq + 1,
       timestamp: this.#now().toISOString(),
       prevHash: this.#lastHash,

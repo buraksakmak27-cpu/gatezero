@@ -18,6 +18,15 @@
  *                [--checkpoint <path>]
  *   gatezero verify-proof --bundle <path> [--public-key <path>] [--key-id <id>]
  *   gatezero verify-receipt --file <receipt.json> --public-key <pub.pem> [--args-json <json>]
+ *   gatezero rollback --receipt <receipt.json> --public-key <pub.pem> --policy <path> --server <id>
+ *                (--signing-key-env <ENV> | --signing-key-file <path>) --actor <name> --reason <text>
+ *                --ledger-dir <dir> [--audit-log <path>] [--out <reversal.json>]
+ *   gatezero claim --receipt <receipt.json> --public-key <pub.pem>
+ *                (--signing-key-env <ENV> | --signing-key-file <path>) --claimant <name>
+ *                --kind <irreversible_action|compensation_failed|dispute> --reason <text>
+ *                [--amount-minor <n> --currency <CUR>] [--reversal <reversal.json>] [--out <claim.json>]
+ *   gatezero verify-reversal --file <reversal.json> --public-key <pub.pem> [--receipt <receipt.json>]
+ *   gatezero verify-claim --file <claim.json> --public-key <pub.pem> [--receipt-public-key <pub.pem>]
  *   gatezero token mint --signing-key <root.key> --principal <id> --subject <agent>
  *                --subject-key <agent.pub> --servers <a,b> --tools <x,y>
  *                (--ttl <seconds> | --expires-at <iso>) [--max-depth <n>] [--out <chain.json>]
@@ -76,6 +85,8 @@ import { VERSION } from "./version.js";
 import { isLoopbackHost, startHttpGateway, type HttpGateway } from "./proxy/http-gateway.js";
 import { verifyActionReceipt } from "./receipts/receipt.js";
 import { BudgetLedger, formatMinor } from "./budget/ledger.js";
+import { CLAIM_KINDS, createRemediationClaim, verifyRemediationClaim, verifyReversalReceipt, type ClaimKind, type ReversalReceipt } from "./accountability/records.js";
+import { executeRollback, FileReversalLedger } from "./accountability/rollback.js";
 
 export { VERSION };
 const DEFAULT_TOKEN_ENV = "GATEZERO_APPROVAL_TOKEN";
@@ -108,6 +119,15 @@ Usage:
                [--checkpoint <path>]
   gatezero verify-proof --bundle <path> [--public-key <path>] [--key-id <id>]
   gatezero verify-receipt --file <receipt.json> --public-key <pub.pem> [--args-json <json>]
+  gatezero rollback --receipt <receipt.json> --public-key <pub.pem> --policy <path> --server <id>
+               (--signing-key-env <ENV> | --signing-key-file <path>) --actor <name> --reason <text>
+               --ledger-dir <dir> [--audit-log <path>] [--out <reversal.json>]
+  gatezero claim --receipt <receipt.json> --public-key <pub.pem>
+               (--signing-key-env <ENV> | --signing-key-file <path>) --claimant <name>
+               --kind <irreversible_action|compensation_failed|dispute> --reason <text>
+               [--amount-minor <n> --currency <CUR>] [--reversal <reversal.json>] [--out <claim.json>]
+  gatezero verify-reversal --file <reversal.json> --public-key <pub.pem> [--receipt <receipt.json>]
+  gatezero verify-claim --file <claim.json> --public-key <pub.pem> [--receipt-public-key <pub.pem>]
   gatezero token mint --signing-key <root.key> --principal <id> --subject <agent>
                --subject-key <agent.pub> --servers <a,b> --tools <x,y>
                (--ttl <seconds> | --expires-at <iso>) [--max-depth <n>] [--out <chain.json>]
@@ -828,9 +848,194 @@ async function verifyReceiptCommand(args: readonly string[], io: CliIO): Promise
       `  delegation: ${d !== undefined ? `${d.chainPath.join(" -> ")} (root ${d.rootPrincipal}, depth ${d.depth})` : "none"}`,
       `  spend:      ${r.spend !== undefined ? formatMinor(r.spend.amountMinor, r.spend.currency) : "none (unmetered)"}`,
       `  audit link: seq ${r.auditSeq}, entryHash ${r.auditEntryHash}`,
+      `  integrity:  ${r.integrity ?? "not recorded"}${r.declassifiedBy !== undefined ? ` (declassified by ${r.declassifiedBy})` : ""}`,
+      `  reversible: ${r.reversibility ?? "not recorded"}${r.compensationPlan !== undefined ? ` (compensation ${r.compensationPlan.tool} until ${r.compensationPlan.expiresAt})` : ""}`,
+      `  owner:      ${formatAccountability(r.accountability)}`,
       `  arguments:  ${values["args-json"] !== undefined ? "MATCH (--args-json hashes to argsHash)" : `argsHash ${r.argsHash} (pass --args-json to check)`}`,
       `  result:     ${result !== undefined ? "MATCH (the result in the file hashes to resultHash)" : `resultHash ${r.resultHash}`}`,
       `  signature:  verified (Ed25519 key ${r.keyId})`,
+      "",
+    ].join("\n"),
+  );
+  return 0;
+}
+
+function formatAccountability(a: { owner: string; liabilityCapMinor?: number | undefined; currency?: string | undefined } | undefined): string {
+  if (a === undefined) return "not recorded";
+  return a.liabilityCapMinor !== undefined && a.currency !== undefined ? `${a.owner} (liability cap ${formatMinor(a.liabilityCapMinor, a.currency)})` : a.owner;
+}
+
+/** Write JSON to --out (never overwriting an existing file), or to stdout. */
+async function writeJsonOut(path: string | undefined, value: unknown, io: CliIO): Promise<void> {
+  const json = `${JSON.stringify(value, null, 2)}\n`;
+  if (path === undefined) io.stdout.write(json);
+  else await writeFile(resolve(path), json, { mode: 0o600, flag: "wx" });
+}
+
+const publicKeyText = async (path: string | undefined, flag: string): Promise<string> =>
+  readTextFile(resolve(required(path, flag)), "public key", 16 * 1024);
+
+// ---------------------------------------------------------------------------
+// rollback / claim / verify-reversal / verify-claim
+// ---------------------------------------------------------------------------
+
+async function rollbackCommand(args: readonly string[], io: CliIO): Promise<number> {
+  const { values } = parse(args, {
+    receipt: { type: "string" },
+    "public-key": { type: "string" },
+    policy: { type: "string" },
+    server: { type: "string" },
+    "signing-key-env": { type: "string" },
+    "signing-key-file": { type: "string" },
+    actor: { type: "string" },
+    reason: { type: "string" },
+    "ledger-dir": { type: "string" },
+    "audit-log": { type: "string" },
+    out: { type: "string" },
+  });
+  const receiptPath = resolve(required(values.receipt, "--receipt"));
+  const publicKeyPem = await publicKeyText(values["public-key"], "--public-key");
+  const policyPath = resolve(required(values.policy, "--policy"));
+  const serverId = required(values.server, "--server");
+  const actor = required(values.actor, "--actor");
+  const reason = required(values.reason, "--reason");
+  const ledgerDir = resolve(required(values["ledger-dir"], "--ledger-dir"));
+  const signer = await signingKeyFrom(values, io);
+  if (signer === undefined) throw new UsageError("rollback needs --signing-key-env or --signing-key-file (it signs the reversal receipt)");
+  const { receipt } = extractReceipt(await readJsonFile(receiptPath, "receipt"));
+
+  const loadResult = await loadPolicyFromFile(policyPath);
+  if (!loadResult.ok) throw new Error(loadResult.error.message);
+  const { policy } = loadResult.value;
+  const server = Object.hasOwn(policy.servers, serverId) ? policy.servers[serverId] : undefined;
+  if (server === undefined) throw new Error(`server "${serverId}" is not defined in the policy`);
+  const secrets = await resolveServerCredentials(policy, serverId, { baseDir: dirname(policyPath), env: io.env });
+  const downstream = await connectDownstream({ config: server, secrets, parentEnv: io.env });
+  let outcome;
+  try {
+    outcome = await executeRollback({
+      receipt,
+      publicKeyPem,
+      signer,
+      // Only the sealed tool + arguments from the signed receipt are ever called.
+      executor: (tool, toolArgs) => downstream.callTool(tool, toolArgs, { timeoutMs: 60_000 }),
+      ledger: new FileReversalLedger(ledgerDir),
+      actor,
+      reason,
+      server: serverId,
+      ...(values["audit-log"] !== undefined ? { auditLog: { path: resolve(values["audit-log"]), publicKeyPem } } : {}),
+    });
+  } finally {
+    await downstream.close();
+  }
+  if (outcome.reversal !== undefined && (outcome.ok || outcome.code === "COMPENSATION_FAILED")) await writeJsonOut(values.out, outcome.reversal, io);
+  if (!outcome.ok) {
+    io.stderr.write(`ROLLBACK REFUSED: ${outcome.code}\n  ${outcome.reason}\n`);
+    return 1;
+  }
+  const r = outcome.reversal;
+  io.stderr.write(`OK: compensated with ${r.server}/${r.tool} (reversal ${r.reversalId} for receipt ${r.originalReceiptId})\n`);
+  return 0;
+}
+
+async function claimCommand(args: readonly string[], io: CliIO): Promise<number> {
+  const { values } = parse(args, {
+    receipt: { type: "string" },
+    "public-key": { type: "string" },
+    "signing-key-env": { type: "string" },
+    "signing-key-file": { type: "string" },
+    claimant: { type: "string" },
+    kind: { type: "string" },
+    reason: { type: "string" },
+    "amount-minor": { type: "string" },
+    currency: { type: "string" },
+    reversal: { type: "string" },
+    out: { type: "string" },
+  });
+  const kind = required(values.kind, "--kind");
+  if (!(CLAIM_KINDS as readonly string[]).includes(kind)) throw new UsageError(`--kind must be one of ${CLAIM_KINDS.join(", ")}`);
+  const signer = await signingKeyFrom(values, io);
+  if (signer === undefined) throw new UsageError("claim needs --signing-key-env or --signing-key-file");
+  if ((values["amount-minor"] === undefined) !== (values.currency === undefined)) throw new UsageError("--amount-minor and --currency go together");
+  let claimedAmount: { amountMinor: number; currency: string } | undefined;
+  if (values["amount-minor"] !== undefined && values.currency !== undefined) {
+    if (!/^\d{1,15}$/.test(values["amount-minor"])) throw new UsageError("--amount-minor must be a non-negative integer (minor units, e.g. cents)");
+    claimedAmount = { amountMinor: Number(values["amount-minor"]), currency: values.currency };
+  }
+  const { receipt } = extractReceipt(await readJsonFile(resolve(required(values.receipt, "--receipt")), "receipt"));
+  const result = createRemediationClaim({
+    receipt,
+    receiptPublicKeyPem: await publicKeyText(values["public-key"], "--public-key"),
+    signer,
+    claimant: required(values.claimant, "--claimant"),
+    kind: kind as ClaimKind,
+    reason: required(values.reason, "--reason"),
+    ...(claimedAmount !== undefined ? { claimedAmount } : {}),
+    ...(values.reversal !== undefined ? { reversal: await readJsonFile(resolve(values.reversal), "reversal receipt") } : {}),
+  });
+  if (!result.ok) {
+    io.stderr.write(`CLAIM REFUSED: ${result.code}\n  ${result.reason}\n`);
+    return 1;
+  }
+  await writeJsonOut(values.out, result.claim, io);
+  io.stderr.write(`OK: remediation claim ${result.claim.claimId} signed (key ${result.claim.keyId})\n`);
+  return 0;
+}
+
+async function verifyReversalCommand(args: readonly string[], io: CliIO): Promise<number> {
+  const { values } = parse(args, { file: { type: "string" }, "public-key": { type: "string" }, receipt: { type: "string" } });
+  const path = resolve(required(values.file, "--file"));
+  const original = values.receipt !== undefined ? extractReceipt(await readJsonFile(resolve(values.receipt), "receipt")).receipt : undefined;
+  const result = verifyReversalReceipt(await readJsonFile(path, "reversal receipt"), {
+    publicKeyPem: await publicKeyText(values["public-key"], "--public-key"),
+    ...(original !== undefined ? { originalReceipt: original } : {}),
+  });
+  if (!result.ok) {
+    io.stdout.write(`INVALID: reversal receipt failed verification\n  file:   ${path}\n  code:   ${result.code}\n  reason: ${result.reason}\n`);
+    return 1;
+  }
+  const r: ReversalReceipt = result.reversal;
+  io.stdout.write(
+    [
+      "OK: reversal receipt is valid",
+      `  reversal:   ${r.reversalId} (issued ${r.issuedAt})`,
+      `  outcome:    ${r.outcome}${r.outcome === "failed" ? " (compensation returned an error: file a remediation claim)" : ""}`,
+      `  original:   receipt ${r.originalReceiptId} (sha256 ${r.originalReceiptHash})${original !== undefined ? " - LINK VERIFIED" : " (pass --receipt to check the link)"}`,
+      `  policy:     ${r.policyHash}`,
+      `  executed:   ${r.server}/${r.tool} (argumentsHash ${r.argumentsHash})`,
+      `  by:         ${r.actor}: ${r.reason}`,
+      `  signature:  verified (Ed25519 key ${r.keyId})`,
+      "",
+    ].join("\n"),
+  );
+  return 0;
+}
+
+async function verifyClaimCommand(args: readonly string[], io: CliIO): Promise<number> {
+  const { values } = parse(args, { file: { type: "string" }, "public-key": { type: "string" }, "receipt-public-key": { type: "string" } });
+  const path = resolve(required(values.file, "--file"));
+  const result = verifyRemediationClaim(await readJsonFile(path, "remediation claim"), {
+    publicKeyPem: await publicKeyText(values["public-key"], "--public-key"),
+    ...(values["receipt-public-key"] !== undefined ? { receiptPublicKeyPem: await publicKeyText(values["receipt-public-key"], "--receipt-public-key") } : {}),
+  });
+  if (!result.ok) {
+    io.stdout.write(`INVALID: remediation claim failed verification\n  file:   ${path}\n  code:   ${result.code}\n  reason: ${result.reason}\n`);
+    return 1;
+  }
+  const c = result.claim;
+  const tainted = c.taintSources !== undefined && c.taintSources.length > 0 ? ` (tainted by ${c.taintSources.map((t) => `${t.server}/${t.tool}`).join(", ")})` : "";
+  io.stdout.write(
+    [
+      "OK: remediation claim is valid",
+      `  claim:      ${c.claimId} (issued ${c.issuedAt}) by ${c.claimant}`,
+      `  kind:       ${c.kind}: ${c.reason}`,
+      `  amount:     ${c.claimedAmount !== undefined ? formatMinor(c.claimedAmount.amountMinor, c.claimedAmount.currency) : "none stated"}`,
+      `  action:     ${c.receipt.server}/${c.receipt.tool} (receipt ${c.receipt.receiptId}, rule ${c.receipt.matchedRuleId})`,
+      `  policy:     ${c.policyHash}`,
+      `  owner:      ${formatAccountability(c.accountability)}`,
+      `  reversible: ${c.reversibility ?? "not recorded"}${c.reversal !== undefined ? ` (reversal ${c.reversal.reversalId}: ${c.reversal.outcome})` : ""}`,
+      `  integrity:  ${c.integrity ?? "not recorded"}${tainted}`,
+      `  signature:  verified (claim key ${c.keyId}, receipt key ${c.receipt.keyId})`,
       "",
     ].join("\n"),
   );
@@ -1286,6 +1491,14 @@ export async function main(argv: readonly string[], io: CliIO = defaultIO()): Pr
         return await verifyReceiptCommand(args, io);
       case "verify-proof":
         return await verifyProofCommand(args, io);
+      case "rollback":
+        return await rollbackCommand(args, io);
+      case "claim":
+        return await claimCommand(args, io);
+      case "verify-reversal":
+        return await verifyReversalCommand(args, io);
+      case "verify-claim":
+        return await verifyClaimCommand(args, io);
       case "approve":
         return await approveCommand(args, io);
       case "token":

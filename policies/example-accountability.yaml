@@ -1,0 +1,73 @@
+# GateZero policy template: verifiable accountability and compensating rollback.
+#
+# Every allowed call is sealed (audit entry + signed receipt) with the exact
+# policy hash, who is accountable for it (and up to what amount), and whether
+# it can be undone. For compensable calls, the compensating action is resolved
+# from the call's own arguments ($args.*) and result ($result.*) and sealed
+# into the receipt, so `gatezero rollback` can run exactly that, exactly once.
+#
+#   gatezero run --policy policies/example-accountability.yaml --server payments
+#   gatezero rollback --receipt receipt.json ...    # compensable actions
+#   gatezero claim --receipt receipt.json ...       # irreversible / failed compensation
+#   npm run demo:accountability
+version: 1
+name: payments-accountability
+description: Payments agent with sealed accountability and compensating rollback
+default: deny
+
+servers:
+  payments:
+    command: npx
+    args: ["-y", "@example/payments-mcp-server"]
+    credentials:
+      PAYMENTS_API_KEY: { from: env, key: PAYMENTS_API_KEY }
+
+rules:
+  - id: deny-account-changes
+    effect: deny
+    server: payments
+    tools: [close_account, change_payout_bank]
+    reason: Account and bank changes are never done by the agent
+
+  - id: read-balances
+    effect: allow
+    server: payments
+    tools: [get_balance, list_charges]
+    read_only: true            # inferred reversibility: reversible
+    reason: Read-only
+
+  # Compensable: undone by a refund of exactly this charge.
+  - id: charge-customers
+    effect: allow
+    server: payments
+    tools: [charge]
+    conditions:
+      - { arg: amount_cents, lte: 50000 }
+    reason: The agent may charge up to $500.00
+    accountability: { owner: payments-ops, liability_cap_cents: 50000, currency: USD }
+    compensation:
+      tool: refund_charge
+      arg_map:
+        charge_id: $result.charge_id     # from the charge's structured result
+        amount_cents: $args.amount_cents # from the original arguments
+        currency: $args.currency
+      window_seconds: 86400              # refunds are accepted for 24h
+
+  # Irreversible: money that left cannot be pulled back by the agent.
+  - id: vendor-payouts
+    effect: allow
+    server: payments
+    tools: [send_payout]
+    conditions:
+      - { arg: amount_cents, lte: 250000 }
+    reason: The agent may pay approved vendors up to $2,500.00
+    reversibility: irreversible
+    accountability: { owner: treasury, liability_cap_cents: 250000, currency: USD }
+
+audit:
+  sink: file
+  path: ./gatezero-audit.jsonl
+  hash_chain: true
+  redact:
+    keys: [token, authorization, password, secret, api_key, card_number]
+    detectors: [github_token, openai_key, anthropic_key, aws_access_key, jwt, private_key, email]

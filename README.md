@@ -50,6 +50,7 @@ Agent ── X-GateZero-Proof (delegation chain + PoP signature) ──► count
 | Portable, signed action receipts for every executed call | `verify-receipt` |
 | Two-sided trust network: counterparties verify agent requests (PoP, revocation, spend mandates) | `import … from "gatezero-core/verify"`, `npm run demo:network` |
 | Deterministic information flow control: structural prompt-injection isolation (session taint tracking) | `untrusted_source` / `requires_trusted_context` rules, `npm run demo:isolation` |
+| Verifiable accountability: policy-bound receipts, compensating rollback (exactly once), signed remediation claims | `rollback`, `claim`, `verify-reversal`, `verify-claim`, `npm run demo:accountability` |
 | Hard budget envelopes and delegated spend mandates (integer minor units, two-phase reservation) | `budget:` policy block, `GET /budget`, console readout |
 | Multi-agent delegation chains with strict scope narrowing | `token mint`, `token delegate`, `token verify` |
 | Blast-radius circuit breaker, rate limits, global kill-switch | `kill-switch status / trip / reset` |
@@ -281,6 +282,45 @@ npm run demo:isolation   # clean send → ALLOWED; read a poisoned email → the
 
 Template: [`policies/example-isolation.yaml`](policies/example-isolation.yaml).
 
+## Accountability & Reversibility
+
+Every executed call is sealed into its audit entry and signed receipt with three things:
+- **The policy:** `policyHash`, the SHA-256 of the exact policy file in force.
+- **Who answers for it:** the authorizing rule's `accountability` owner and liability cap.
+- **Whether it can be undone:** `reversibility`. When the rule doesn't declare it, GateZero infers it: `read_only` → `reversible`, a `compensation` block → `compensable`, anything else → `irreversible`.
+
+```yaml
+- id: charge-customers
+  effect: allow
+  server: payments
+  tools: [charge]
+  reason: The agent may charge up to $500.00
+  accountability: { owner: payments-ops, liability_cap_cents: 50000, currency: USD }
+  compensation:
+    tool: refund_charge
+    arg_map: { charge_id: $result.charge_id, amount_cents: $args.amount_cents, currency: $args.currency }
+    window_seconds: 86400
+```
+
+- **Sealed compensation plan:** when a compensable call succeeds, GateZero builds its compensation plan from the call's arguments (`$args.<path>`) and its structured result (`$result.<path>`). The plan is the tool, the mapped arguments, their hash and an expiry, and it is covered by the receipt's signature. If any mapped value is missing, no plan is sealed. If a mapped value would carry redacted data (PII) or a credential, the plan is withheld so it never enters a receipt. Map identifiers only.
+- **`gatezero rollback` / `executeRollback`:** verifies the receipt's Ed25519 signature first. With `--audit-log`, it also checks the hash chain and the receipt's link into it. It then checks the window (`COMPENSATION_WINDOW_EXPIRED`) and claims the receipt in a reversal ledger. The ledger uses atomic exclusive file creation, so this holds across processes too. Only then does it run exactly the sealed call. The result is a signed `ReversalReceipt` that links to the original by id and SHA-256 and repeats its `policyHash`.
+  - A second rollback gets `ALREADY_REVERSED`.
+  - A failed or interrupted attempt is never retried automatically (`REVERSAL_ATTEMPTED`): a failed refund may still have gone through.
+- **`gatezero claim` / `createRemediationClaim`:** for irreversible actions, failed compensations or disputes. It produces a self-contained, signed `RemediationClaim` that embeds the original receipt and, if any, the failed reversal. It binds `policyHash`, `integrity`, `taintSources`, `accountability`, `reversibility`, the reason and the claimed amount, which may not exceed the liability cap. Claims that contradict the receipt are refused, for example `irreversible_action` on a compensable call.
+- **Offline verification:** `verifyReversalReceipt`, `verifyRemediationClaim` and `verifyAccountabilityChain` are exported from `gatezero-core/verify`; `gatezero verify-reversal` and `gatezero verify-claim` are the CLI versions. They need only public keys and the JSON, and a chain resolves to `active`, `reversed`, `compensation_failed` or `claimed`.
+
+```bash
+gatezero rollback --receipt receipt.json --public-key gw.pub --policy policy.yaml --server payments \
+  --signing-key-file gw.key --actor ops:dana --reason "duplicate charge" \
+  --ledger-dir ./reversals --audit-log audit.jsonl --out reversal.json
+gatezero claim --receipt payout.json --public-key gw.pub --signing-key-file gw.key --claimant acme-finance \
+  --kind irreversible_action --reason "duplicate payout" --amount-minor 125000 --currency USD --out claim.json
+gatezero verify-claim --file claim.json --public-key gw.pub
+npm run demo:accountability   # $40 charge → rollback → ALREADY_REVERSED; irreversible payout → signed claim
+```
+
+The rollback calls the downstream server directly with the server's own credentials. Its authorization is the sealed plan inside the gateway-signed receipt (exact tool and argument hash), not a fresh policy decision. Template: [`policies/example-accountability.yaml`](policies/example-accountability.yaml).
+
 ## Portable Action Receipts
 
 With a signing key configured (`--signing-key-file` / `--signing-key-env`), every call that GateZero actually executes returns a signed **Action Receipt** in `_meta.gatezero.receipt`. This covers calls allowed by policy and calls approved by a human. A third party can check the receipt offline, with only the gateway's public key, without trusting the agent or contacting GateZero. That third party might be the API being called, an auditor, a customer or an insurer.
@@ -455,7 +495,7 @@ Only tool **names** are recorded, never argument values. `--passthrough` forward
 
 ## Security guarantees
 
-All guarantees are enforced in code and covered by the test suite (1041 Vitest tests). It includes end-to-end tests that spawn the real CLI against real MCP servers over stdio and Streamable HTTP.
+All guarantees are enforced in code and covered by the test suite (1074 Vitest tests). It includes end-to-end tests that spawn the real CLI against real MCP servers over stdio and Streamable HTTP.
 
 | Guarantee | What it means | Where it's tested |
 |---|---|---|
@@ -464,6 +504,7 @@ All guarantees are enforced in code and covered by the test suite (1041 Vitest t
 | **Zero-bypass credentials** | Secrets are resolved from env/files at startup and injected only into the downstream process env or the outbound HTTP headers. Responses and errors are scrubbed of credential values (raw, JSON-escaped, URL-encoded, base64) and secret patterns. | `tests/config/`, `tests/proxy/env-scrub.test.ts`, `tests/proxy/http-e2e.test.ts` |
 | **SHA-256 approval binding** | An approval is valid only for the same server + tool + SHA-256 of RFC 8785-canonical arguments, within its TTL, once. Comparisons are constant-time. Every approval channel (console, Slack, CLI) goes through the same store. | `tests/approval/`, `tests/proxy/e2e.test.ts` |
 | **Information flow control** | Session integrity is a one-way `trusted → untrusted` state set when an `untrusted_source` tool's output is returned to the agent. It is passed into the pure evaluator like the timestamp. Tools that need a trusted context are then denied (`TAINT_VIOLATION`) or released only by a hash-bound, single-use human declassification. | `tests/ifc/`, `tests/policy/ifc.test.ts`, `tests/verify/trusted-context.test.ts` |
+| **Exactly-once compensation** | A rollback runs only the plan sealed in a verified receipt, within its window, after an atomic ledger claim. It never runs twice, even concurrently or across processes. Reversal receipts and remediation claims are domain-separated Ed25519 signatures, cryptographically linked to the original receipt and policy. | `tests/accountability/` |
 | **Tamper-evident audit log** | Every decision and event is appended as canonical JSON with `prevHash`/`entryHash`, redacted before hashing, and optionally Ed25519-signed. Signed checkpoints catch truncation, and proof bundles verify offline. | `tests/audit/` (every single-character edit is detected) |
 
 ## Current scope and roadmap
@@ -492,6 +533,7 @@ npm run build       # compile to dist/
 npm run demo        # prompt-injection demo
 npm run demo:network  # two-company trust network demo
 npm run demo:isolation  # information flow control / prompt-injection isolation demo
+npm run demo:accountability  # accountability, rollback and remediation claim demo
 ```
 
 Engineering and security invariants for contributors are listed in [`CLAUDE.md`](CLAUDE.md).

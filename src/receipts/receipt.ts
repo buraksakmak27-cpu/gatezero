@@ -9,6 +9,9 @@
  *   - who approved it:    approval { approvalId, approverId, approvedAt, argsHash }
  *   - who initiated it:   delegation { rootPrincipal, subject, depth, chainPath }
  *   - audit link:         auditSeq + auditEntryHash of the `execution_result` entry
+ *   - accountability:     reversibility, accountable owner + liability cap, and for
+ *                         compensable calls a sealed compensationPlan (compensating
+ *                         tool, mapped arguments, argumentsHash, expiresAt)
  *   - information flow:   integrity ("trusted" | "untrusted") of the agent session
  *                         when the call was authorized, taintSources (provenance),
  *                         declassifiedBy (the approver who released a tainted call)
@@ -27,6 +30,7 @@ import { z } from "zod";
 import { KEY_ID_PATTERN, loadPublicKey, SIGNATURE_PATTERN, type PublicVerificationKey, type SigningKey } from "../audit/signing.js";
 import { canonicalJson, sha256Hex } from "../utils/canonical.js";
 import { SessionIntegritySchema, TaintSourcesSchema } from "../ifc/session.js";
+import { AccountabilitySchema, CompensationPlanSchema, ReversibilitySchema } from "../accountability/types.js";
 
 export const RECEIPT_DOMAIN = "gatezero-receipt-v1\n";
 export const RECEIPT_VERSION = "1.0";
@@ -77,6 +81,11 @@ const ReceiptObjectSchema = z.strictObject({
   integrity: SessionIntegritySchema.optional(),
   taintSources: TaintSourcesSchema.optional(),
   declassifiedBy: Text(128).optional(),
+  /** How the action can be undone (absent in pre-accountability receipts). */
+  reversibility: ReversibilitySchema.optional(),
+  accountability: AccountabilitySchema.optional(),
+  /** Sealed compensating action (compensable, successful calls only). */
+  compensationPlan: CompensationPlanSchema.optional(),
   auditSeq: z.number().int().positive(),
   auditEntryHash: HEX64,
   keyId: z.string().regex(KEY_ID_PATTERN, "keyId"),
@@ -103,6 +112,20 @@ export const ActionReceiptSchema = ReceiptObjectSchema.superRefine((r, ctx) => {
   }
   if (r.declassifiedBy !== undefined && (r.integrity !== "untrusted" || r.approval === undefined || r.approval.approverId !== r.declassifiedBy)) {
     ctx.addIssue({ code: "custom", path: ["declassifiedBy"], message: "declassifiedBy must be the approver of an untrusted, human-approved call" });
+  }
+  if (r.compensationPlan !== undefined) {
+    const plan = r.compensationPlan;
+    if (r.reversibility !== "compensable" || r.isError) {
+      ctx.addIssue({ code: "custom", path: ["compensationPlan"], message: "only successful compensable calls carry a compensation plan" });
+    }
+    if (plan.server !== r.server) ctx.addIssue({ code: "custom", path: ["compensationPlan", "server"], message: "compensation must run on the same server" });
+    let hash: string | undefined;
+    try {
+      hash = sha256Hex(canonicalJson(plan.arguments));
+    } catch {
+      hash = undefined;
+    }
+    if (hash !== plan.argumentsHash) ctx.addIssue({ code: "custom", path: ["compensationPlan", "argumentsHash"], message: "argumentsHash does not match the plan's arguments" });
   }
   if (r.delegation !== undefined) {
     const path = r.delegation.chainPath;

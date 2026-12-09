@@ -29,6 +29,13 @@
  * hash-bound call and leaves the session untrusted). Every audit entry and
  * receipt records the session's integrity and taint provenance.
  *
+ * Accountability: the rule that authorized a call defines its reversibility
+ * and accountable owner. For a successful compensable call the compensation
+ * plan (compensating tool + arguments mapped from `$args` / `$result` +
+ * expiry) is resolved and sealed into the `execution_result` audit entry
+ * (hash only) and the signed receipt. A plan whose mapped arguments would
+ * carry redacted or credential data is withheld (never sealed).
+ *
  * Fail-closed: any audit write failure or unexpected error returns an
  * isError result and the call is never forwarded.
  */
@@ -53,6 +60,9 @@ import { CircuitBreaker, type BreakerEvent } from "../limits/breaker.js";
 import { BudgetLedger, formatMinor, type MandateLimit } from "../budget/ledger.js";
 import { evaluatePolicy, type PolicyDecision } from "../policy/evaluator.js";
 import { SessionTaint } from "../ifc/session.js";
+import { accountabilityForRule, resolveCompensationPlan } from "../accountability/plan.js";
+import type { Accountability, CompensationPlan, Reversibility } from "../accountability/types.js";
+import { canonicalJson } from "../utils/canonical.js";
 import type { LoadedPolicy } from "../policy/loader.js";
 import type { DownstreamTools } from "./downstream.js";
 import { createResponseScrubber, type Scrubber } from "./scrub.js";
@@ -72,7 +82,17 @@ interface AuditLink {
   readonly entryHash: string;
 }
 
-type AuditFn = (eventType: AuditEvent["eventType"], reason: string, extra?: { readonly declassifiedBy?: string }) => Promise<AuditLink | undefined>;
+type AuditExtra = Partial<Pick<AuditEvent, "declassifiedBy" | "reversibility" | "accountability" | "compensationPlan">>;
+type AuditFn = (eventType: AuditEvent["eventType"], reason: string, extra?: AuditExtra) => Promise<AuditLink | undefined>;
+
+/** Accountability of one executed call (from its authorizing rule) plus its sealed plan, if any. */
+interface ExecutedAccountability {
+  readonly reversibility: Reversibility;
+  readonly accountability?: Accountability | undefined;
+  readonly plan?: CompensationPlan | undefined;
+  /** Why a compensable call has no plan. */
+  readonly planNote?: string | undefined;
+}
 
 /** Everything a receipt needs besides the call itself. */
 interface ReceiptContext {
@@ -325,7 +345,7 @@ export class Gateway {
           evaluationMs: decision.evaluationMs,
           ...(spend !== undefined ? { spend } : {}),
           ...ifcFields(session),
-          ...(extra?.declassifiedBy !== undefined ? { declassifiedBy: extra.declassifiedBy } : {}),
+          ...(extra ?? {}),
         });
 
       try {
@@ -509,10 +529,42 @@ export class Gateway {
     // The downstream call was attempted: the money may have moved, so the spend counts.
     if (receiptCtx.reservationId !== undefined) this.#ledger?.commit(receiptCtx.reservationId);
     // If the outcome cannot be audited, the agent does not receive it.
+    const acct = this.#accountability(tool, args, result, receiptCtx.decision.matchedRuleId);
+    if (acct.plan !== undefined) auditReason += `; compensation plan sealed: ${acct.plan.tool} until ${acct.plan.expiresAt}`;
+    else if (acct.planNote !== undefined) auditReason += `; no compensation plan: ${acct.planNote}`;
     const link = await audit("execution_result", auditReason, {
       ...(receiptCtx.declassifiedBy !== undefined ? { declassifiedBy: receiptCtx.declassifiedBy } : {}),
+      reversibility: acct.reversibility,
+      ...(acct.accountability !== undefined ? { accountability: acct.accountability } : {}),
+      ...(acct.plan !== undefined
+        ? { compensationPlan: { server: acct.plan.server, tool: acct.plan.tool, argumentsHash: acct.plan.argumentsHash, expiresAt: acct.plan.expiresAt } }
+        : {}),
     });
-    return this.#attachReceipt(result, tool, args, link, receiptCtx);
+    return this.#attachReceipt(result, tool, args, link, receiptCtx, acct);
+  }
+
+  /**
+   * Accountability of an executed call. A plan is sealed only if its mapped
+   * arguments survive redaction and credential scrubbing unchanged: the plan
+   * travels in receipts, so it must never carry secrets or PII.
+   */
+  #accountability(tool: string, args: Record<string, unknown>, result: CallToolResult, ruleId: string): ExecutedAccountability {
+    const base = accountabilityForRule(this.#o.loaded.policy, ruleId);
+    const out = { reversibility: base.reversibility, accountability: base.accountability };
+    if (base.compensation === undefined) return out;
+    // The call has already run: nothing here may throw into the error path.
+    try {
+      const resolved = resolveCompensationPlan(base.compensation, { server: this.#o.serverId, args, result, now: this.#now() });
+      if (!resolved.ok) return { ...out, planNote: resolved.reason };
+      const plain = canonicalJson(resolved.plan.arguments);
+      if (canonicalJson(this.#redact(resolved.plan.arguments)) !== plain || canonicalJson(this.#scrub(resolved.plan.arguments)) !== plain) {
+        this.#log(`compensation plan for ${tool} withheld: mapped arguments contain redacted or secret data`);
+        return { ...out, planNote: "withheld: mapped arguments contain redacted or secret data" };
+      }
+      return { ...out, plan: resolved.plan };
+    } catch {
+      return { ...out, planNote: "compensation plan could not be resolved" };
+    }
   }
 
   /**
@@ -520,7 +572,14 @@ export class Gateway {
    * `_meta.gatezero.receipt`. Contains only hashes (no arguments, results or
    * credentials). Without a signer, the result is returned unchanged.
    */
-  #attachReceipt(result: CallToolResult, tool: string, args: Record<string, unknown>, link: AuditLink | undefined, ctx: ReceiptContext): CallToolResult {
+  #attachReceipt(
+    result: CallToolResult,
+    tool: string,
+    args: Record<string, unknown>,
+    link: AuditLink | undefined,
+    ctx: ReceiptContext,
+    acct: ExecutedAccountability,
+  ): CallToolResult {
     const signer = this.#receiptSigner;
     if (signer === undefined) return result;
     try {
@@ -553,6 +612,9 @@ export class Gateway {
           // Integrity of the session as the agent holds this result (after this call's own output).
           ...ifcFields(ctx.session),
           ...(ctx.declassifiedBy !== undefined ? { declassifiedBy: ctx.declassifiedBy } : {}),
+          reversibility: acct.reversibility,
+          ...(acct.accountability !== undefined ? { accountability: acct.accountability } : {}),
+          ...(acct.plan !== undefined ? { compensationPlan: acct.plan } : {}),
           auditSeq: link.seq,
           auditEntryHash: link.entryHash,
         },

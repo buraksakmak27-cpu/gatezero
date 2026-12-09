@@ -6,6 +6,7 @@ import { z } from "zod";
 import { canonicalJson, sha256Hex } from "../utils/canonical.js";
 import { KEY_ID_PATTERN, SIGNATURE_PATTERN } from "./signing.js";
 import { SessionIntegritySchema, TaintSourcesSchema } from "../ifc/session.js";
+import { AccountabilitySchema, CompensationPlanSummarySchema, ReversibilitySchema } from "../accountability/types.js";
 
 export const GENESIS_HASH = "0".repeat(64);
 
@@ -65,6 +66,11 @@ export const AuditEventSchema = z.strictObject({
   taintSources: TaintSourcesSchema.optional(),
   /** IFC: approver who declassified this one call from a tainted session. */
   declassifiedBy: z.string().min(1).max(256).optional(),
+  /** Accountability of the authorizing rule (on execution_result entries). */
+  reversibility: ReversibilitySchema.optional(),
+  accountability: AccountabilitySchema.optional(),
+  /** The sealed compensation plan (hash only; its argument values are in `arguments`). */
+  compensationPlan: CompensationPlanSummarySchema.optional(),
 });
 
 export const AuditEntrySchema = z.strictObject({

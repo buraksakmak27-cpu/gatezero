@@ -191,11 +191,61 @@ const flowFields = {
   on_tainted: OnTaintedSchema.optional(),
 };
 
+// --- Accountability & reversibility -----------------------------------------
+
+/** Who answers for calls authorized by this rule; optional liability cap in integer minor units. */
+export const RuleAccountabilitySchema = z
+  .strictObject({
+    owner: z.string().min(1).max(128),
+    liability_cap_cents: z.number().int().min(0).refine(Number.isSafeInteger, "Must be a safe integer").optional(),
+    currency: z.string().regex(/^[A-Z]{3}$/, "Must be a 3-letter uppercase currency code (e.g. USD)").optional(),
+  })
+  .refine((a) => (a.liability_cap_cents === undefined) === (a.currency === undefined), "liability_cap_cents and currency must be given together");
+
+/** `$args.<path>` (the original call's arguments) or `$result.<path>` (its structured result). */
+export const CompensationSourceSchema = z
+  .string()
+  .max(300)
+  .regex(/^\$(args|result)\.[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$/, "Must be $args.<path> or $result.<path>")
+  .refine((ref) => ref.split(".").slice(1).every(notForbiddenKey), "Path contains a reserved segment (__proto__, constructor, prototype)")
+  .refine((ref) => ref.split(".").length <= 17, "Path may have at most 16 segments");
+
+const CompensationArgNameSchema = z
+  .string()
+  .min(1)
+  .max(64)
+  .regex(/^[A-Za-z0-9_-]+$/, "Argument names may contain only letters, digits, '_' and '-'")
+  .refine(notForbiddenKey, FORBIDDEN_KEY_MESSAGE);
+
+/** Default time a compensation stays executable after the original call (7 days). */
+export const DEFAULT_COMPENSATION_WINDOW_SECONDS = 7 * 24 * 3600;
+
+export const CompensationSpecSchema = z.strictObject({
+  /** Compensating tool on the same server (an exact name, no globs). */
+  tool: z.string().min(1).max(256).regex(/^[A-Za-z0-9_.\-/:]+$/, "Must be an exact tool name"),
+  /** Compensating argument name -> where its value comes from. */
+  arg_map: z
+    .record(CompensationArgNameSchema, CompensationSourceSchema)
+    .refine((m) => Object.keys(m).length >= 1 && Object.keys(m).length <= 32, "arg_map must have 1-32 entries"),
+  window_seconds: z.number().int().min(1).max(366 * 24 * 3600).optional(),
+});
+
+export type CompensationSpec = z.infer<typeof CompensationSpecSchema>;
+export type RuleAccountability = z.infer<typeof RuleAccountabilitySchema>;
+
+const accountabilityFields = {
+  accountability: RuleAccountabilitySchema.optional(),
+  /** Default inferred: read_only -> reversible; compensation -> compensable; else irreversible. */
+  reversibility: z.enum(["reversible", "compensable", "irreversible"]).optional(),
+  compensation: CompensationSpecSchema.optional(),
+};
+
 export const DenyRuleSchema = z.strictObject({ ...ruleBase, effect: z.literal("deny") });
-export const AllowRuleSchema = z.strictObject({ ...ruleBase, ...flowFields, effect: z.literal("allow") });
+export const AllowRuleSchema = z.strictObject({ ...ruleBase, ...flowFields, ...accountabilityFields, effect: z.literal("allow") });
 export const ApprovalRuleSchema = z.strictObject({
   ...ruleBase,
   ...flowFields,
+  ...accountabilityFields,
   effect: z.literal("require_approval"),
   approval: ApprovalConfigSchema,
 });
@@ -482,6 +532,16 @@ export const PolicySchema = z
             message: `Rule "${rule.id}": read_only and requires_trusted_context contradict each other`,
             path: ["rules", index, "read_only"],
           });
+        }
+        if (rule.compensation !== undefined && rule.reversibility !== undefined && rule.reversibility !== "compensable") {
+          ctx.addIssue({
+            code: "custom",
+            message: `Rule "${rule.id}": a rule with compensation is compensable, not ${rule.reversibility}`,
+            path: ["rules", index, "reversibility"],
+          });
+        }
+        if (rule.reversibility === "compensable" && rule.compensation === undefined) {
+          ctx.addIssue({ code: "custom", message: `Rule "${rule.id}": reversibility compensable requires a compensation block`, path: ["rules", index, "compensation"] });
         }
         if (rule.on_tainted !== undefined && rule.requires_trusted_context !== true && !(isolated && rule.read_only !== true)) {
           ctx.addIssue({

@@ -21,7 +21,7 @@
     "./package.json": "./package.json"
   },
   "bin": {
-    "gatezero": "./dist/cli.js"
+    "gatezero": "dist/cli.js"
   },
   "files": [
     "dist"

@@ -27,3 +27,6 @@ secrets/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local live-testing sandbox (keys, audit logs, workspace)
+sandbox/

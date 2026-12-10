@@ -2,6 +2,8 @@
 
 **The Cryptographic Spend & Authorization Rail for Autonomous AI Agents.**
 
+> **Benchmark:** six MCP attack scenarios (prompt injection, exfiltration through an allowed tool, credential leak, runaway spend, double refund, replay), measured against raw MCP and through GateZero. Read the [technical report](docs/mcp-attack-report.md), or reproduce every number with `npm run benchmark`.
+
 Autonomous agents are starting to move money and change production systems. GateZero makes every action they take **bounded, approved and provable**, on both sides of the transaction:
 
 - **Hard spend mandates.** Budgets are integer minor units (cents), never floating point. A per-call cap, a rolling window cap and a per-agent delegated mandate are all reserved *before* the call goes out, so 20 parallel calls can't race past a $50 limit. A call whose cost can't be determined exactly is denied.
@@ -534,6 +536,7 @@ npm run demo        # prompt-injection demo
 npm run demo:network  # two-company trust network demo
 npm run demo:isolation  # information flow control / prompt-injection isolation demo
 npm run demo:accountability  # accountability, rollback and remediation claim demo
+npm run benchmark   # reproducible 6-scenario attack benchmark (docs/mcp-attack-report.md)
 ```
 
 Engineering and security invariants for contributors are listed in [`CLAUDE.md`](CLAUDE.md).

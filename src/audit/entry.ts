@@ -20,6 +20,11 @@ export const AUDIT_EVENT_TYPES = [
   "gateway_error",
   /** v0.2: call blocked by the circuit breaker / kill-switch, or a breaker trip/reset. */
   "circuit_breaker",
+  /**
+   * v0.2.1: a downstream tool definition failed schema pinning (TOOL_SCHEMA_DRIFT)
+   * or poisoning detection (TOOL_POISONING_DETECTED), or a call to such a tool was blocked.
+   */
+  "tool_integrity",
 ] as const;
 
 export type AuditEventType = (typeof AUDIT_EVENT_TYPES)[number];

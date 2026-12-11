@@ -1,6 +1,6 @@
 {
   "name": "gatezero-core",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Deterministic, fail-closed MCP authorization gateway (AI Agent Action Control)",
   "license": "Apache-2.0",
   "type": "module",
@@ -21,7 +21,8 @@
     "./package.json": "./package.json"
   },
   "bin": {
-    "gatezero": "dist/cli.js"
+    "gatezero": "dist/cli.js",
+    "gatezero-core": "dist/cli.js"
   },
   "files": [
     "dist"

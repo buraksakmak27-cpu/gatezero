@@ -36,10 +36,19 @@
  * (hash only) and the signed receipt. A plan whose mapped arguments would
  * carry redacted or credential data is withheld (never sealed).
  *
+ * Tool schema pinning (v0.2.1): with `schema_pinning` (or per-server
+ * `schema_pins`) every downstream tool definition is hashed (canonical
+ * SHA-256 of name, description, inputSchema) and inspected for hidden
+ * instructions. A pinned tool whose hash differs (TOOL_SCHEMA_DRIFT) or a
+ * poisoned definition (TOOL_POISONING_DETECTED) is audited ("tool_integrity")
+ * and, in enforce mode, removed from tools/list and every call to it is
+ * denied. A call to a tool whose definition was never inspected triggers a
+ * fresh tools/list first; if that fails, the call is denied.
+ *
  * Fail-closed: any audit write failure or unexpected error returns an
  * isError result and the call is never forwarded.
  */
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import {
   CallToolRequestSchema,
@@ -64,6 +73,8 @@ import { accountabilityForRule, resolveCompensationPlan } from "../accountabilit
 import type { Accountability, CompensationPlan, Reversibility } from "../accountability/types.js";
 import { canonicalJson } from "../utils/canonical.js";
 import type { LoadedPolicy } from "../policy/loader.js";
+import { detectToolPoisoning, summarizePoisoning } from "../policy/poisoning.js";
+import { effectivePinning, toolSchemaDigest, type EffectivePinning } from "../policy/toolpin.js";
 import type { DownstreamTools } from "./downstream.js";
 import { createResponseScrubber, type Scrubber } from "./scrub.js";
 import { VERSION } from "../version.js";
@@ -212,6 +223,26 @@ const errorMessage = (err: unknown): string => (err instanceof Error ? err.messa
 /** Thrown internally when an audit write fails: always ends in a deny. */
 class AuditUnavailable extends Error {}
 
+/** Why a tool definition is blocked by schema pinning / poisoning detection. */
+export type ToolIntegrityCode = "TOOL_SCHEMA_DRIFT" | "TOOL_POISONING_DETECTED" | "TOOL_SCHEMA_UNVERIFIED";
+
+/** Integrity verdict for one downstream tool definition. */
+export interface ToolIntegrityVerdict {
+  /** `sha256:<hex>` of the definition; null if it could not be hashed or was never listed. */
+  readonly digest: string | null;
+  readonly blocked?: { readonly code: ToolIntegrityCode; readonly reason: string } | undefined;
+}
+
+/** Upper bound on pages fetched when the gateway lists tools on its own. */
+const MAX_LIST_PAGES = 100;
+
+/** Constant-time equality of two digest strings. */
+function digestEquals(a: string, b: string): boolean {
+  const x = Buffer.from(a, "utf8");
+  const y = Buffer.from(b, "utf8");
+  return x.length === y.length && timingSafeEqual(x, y);
+}
+
 export function deniedResult(message: string): CallToolResult {
   return { content: [{ type: "text", text: message }], isError: true };
 }
@@ -227,6 +258,12 @@ export class Gateway {
   readonly #receiptSigner: SigningKey | undefined;
   readonly #ledger: BudgetLedger | undefined;
   readonly #defaultSession = new SessionTaint();
+  readonly #pinning: EffectivePinning | undefined;
+  /** Latest integrity verdict per tool name (from the most recent listing that contained it). */
+  readonly #verdicts = new Map<string, ToolIntegrityVerdict>();
+  /** Integrity problems already audited from listings (code|tool|digest), to avoid duplicates. */
+  readonly #reportedIntegrity = new Set<string>();
+  #refreshing: Promise<void> | undefined;
 
   constructor(options: GatewayOptions) {
     this.#o = options;
@@ -235,6 +272,7 @@ export class Gateway {
     this.#receiptSigner = options.receiptSigner ?? options.audit.signer;
     const budget = options.loaded.policy.budget;
     this.#ledger = options.ledger ?? (budget !== undefined ? new BudgetLedger(budget) : undefined);
+    this.#pinning = effectivePinning(options.loaded.policy, options.serverId);
     this.#redact = createRedactor(options.redaction);
     this.#scrub = createResponseScrubber(options.secrets, options.redaction.detectors);
     this.#now = options.now ?? (() => new Date());
@@ -249,7 +287,130 @@ export class Gateway {
     } catch (err: unknown) {
       throw new Error(`Downstream tools/list failed: ${this.#scrub.text(errorMessage(err)).slice(0, 1000)}`);
     }
+    if (this.#pinning !== undefined) result = await this.#applyPinning(result);
     return this.#scrub(result) as ListToolsResult;
+  }
+
+  /** Schema pinning configuration for this gateway's server (undefined = off). */
+  get schemaPinning(): EffectivePinning | undefined {
+    return this.#pinning;
+  }
+
+  /** Inspect a listing: record verdicts, audit problems, drop blocked tools in enforce mode. */
+  async #applyPinning(result: ListToolsResult): Promise<ListToolsResult> {
+    const pinning = this.#pinning;
+    if (pinning === undefined) return result;
+    const kept: ListToolsResult["tools"] = [];
+    for (const tool of result.tools) {
+      const verdict = this.inspectTool(tool);
+      this.#verdicts.set(tool.name, verdict);
+      if (verdict.blocked !== undefined) {
+        await this.#reportIntegrity(tool.name, verdict);
+        if (pinning.mode === "enforce") continue;
+      }
+      kept.push(tool);
+    }
+    return kept.length === result.tools.length ? result : { ...result, tools: kept };
+  }
+
+  /** Integrity verdict for one tool definition (pure; no side effects). */
+  inspectTool(tool: { readonly name: string; readonly title?: string | undefined; readonly description?: string | undefined; readonly inputSchema?: unknown }): ToolIntegrityVerdict {
+    const pinning = this.#pinning;
+    let digest: string | null;
+    try {
+      digest = toolSchemaDigest(tool);
+    } catch {
+      digest = null;
+    }
+    if (pinning === undefined) return { digest };
+    const name = tool.name.slice(0, MAX_FIELD);
+    const pinned = pinning.pins.get(tool.name);
+    if (pinned !== undefined) {
+      if (digest === null) {
+        return { digest, blocked: { code: "TOOL_SCHEMA_DRIFT", reason: `definition of pinned tool "${name}" cannot be hashed (pinned ${pinned})` } };
+      }
+      if (!digestEquals(digest, pinned)) {
+        return { digest, blocked: { code: "TOOL_SCHEMA_DRIFT", reason: `definition of pinned tool "${name}" changed: pinned ${pinned}, downstream now serves ${digest}` } };
+      }
+    }
+    if (pinning.detectPoisoning) {
+      const findings = detectToolPoisoning(tool);
+      if (findings.length > 0) {
+        return { digest, blocked: { code: "TOOL_POISONING_DETECTED", reason: `tool "${name}" definition contains hidden instructions: ${summarizePoisoning(findings)}` } };
+      }
+    }
+    return { digest };
+  }
+
+  /** Audit a blocked definition seen in a listing (once per code/tool/digest). Throws AuditUnavailable. */
+  async #reportIntegrity(tool: string, verdict: ToolIntegrityVerdict): Promise<void> {
+    const blocked = verdict.blocked;
+    const pinning = this.#pinning;
+    if (blocked === undefined || pinning === undefined) return;
+    const key = `${blocked.code}|${tool}|${verdict.digest ?? "-"}`;
+    if (this.#reportedIntegrity.has(key)) return;
+    const enforce = pinning.mode === "enforce";
+    await this.#audit({
+      eventType: "tool_integrity",
+      requestId: randomUUID(),
+      server: this.#o.serverId,
+      tool: tool.slice(0, MAX_FIELD),
+      policyHash: this.#o.loaded.policyHash,
+      ...(enforce ? { effect: "deny" as const } : {}),
+      matchedRuleId: null,
+      reason: `${blocked.code}: ${blocked.reason} (${enforce ? "enforce: tool removed from tools/list, every call denied" : "warn: tool still offered"})`.slice(0, 2000),
+      arguments: {},
+    });
+    this.#reportedIntegrity.add(key);
+    this.#log(`${blocked.code} on tool ${JSON.stringify(tool.slice(0, 80))} (${enforce ? "blocked" : "warn only"})`);
+  }
+
+  /**
+   * Verdict for a tool about to be called. A tool never seen in a listing
+   * triggers a full tools/list (all pages) first. Never throws.
+   */
+  async #verdictForCall(tool: string, signal: AbortSignal | undefined): Promise<ToolIntegrityVerdict> {
+    const pinning = this.#pinning;
+    if (pinning === undefined) return { digest: null };
+    if (!this.#verdicts.has(tool)) {
+      try {
+        this.#refreshing ??= this.#refreshVerdicts(signal).finally(() => {
+          this.#refreshing = undefined;
+        });
+        await this.#refreshing;
+      } catch (err: unknown) {
+        if (err instanceof AuditUnavailable) throw err;
+        return {
+          digest: null,
+          blocked: { code: "TOOL_SCHEMA_UNVERIFIED", reason: `cannot verify the definition of "${tool.slice(0, MAX_FIELD)}": downstream tools/list failed (fail-closed)` },
+        };
+      }
+    }
+    const verdict = this.#verdicts.get(tool);
+    if (verdict !== undefined) return verdict;
+    if (pinning.pins.has(tool)) {
+      return { digest: null, blocked: { code: "TOOL_SCHEMA_DRIFT", reason: `pinned tool "${tool.slice(0, MAX_FIELD)}" is not offered by the downstream server` } };
+    }
+    // Unpinned and not listed: nothing to inspect; the policy (and downstream) decide.
+    return { digest: null };
+  }
+
+  /** List every page of downstream tools and record their verdicts. */
+  async #refreshVerdicts(signal: AbortSignal | undefined): Promise<void> {
+    let cursor: string | undefined;
+    for (let page = 0; page < MAX_LIST_PAGES; page++) {
+      const result = await this.#o.downstream.listTools(cursor !== undefined ? { cursor } : undefined, {
+        signal,
+        timeoutMs: this.#o.downstreamTimeoutMs ?? 60_000,
+      });
+      for (const tool of result.tools) {
+        const verdict = this.inspectTool(tool);
+        this.#verdicts.set(tool.name, verdict);
+        if (verdict.blocked !== undefined) await this.#reportIntegrity(tool.name, verdict);
+      }
+      cursor = result.nextCursor;
+      if (cursor === undefined) return;
+    }
   }
 
   /** Enforce policy on one tools/call. Never throws; never forwards on error. */
@@ -270,7 +431,10 @@ export class Gateway {
     try {
       redactedArgs = this.#redact(args);
 
-      // Circuit breaker / kill-switch: before anything else happens.
+      // Schema pinning: may need a downstream tools/list, so it runs before the synchronous section below.
+      const integrity = await this.#verdictForCall(tool, ctx.signal);
+
+      // Circuit breaker / kill-switch: before anything else is decided.
       const gate = this.#breaker.check(tool);
       if (!gate.allowed) {
         const retry = gate.retryAfterSeconds !== undefined ? ` Retry after ${gate.retryAfterSeconds}s.` : "";
@@ -289,6 +453,24 @@ export class Gateway {
 
       // NOTE: from check() to recordDecision() everything is synchronous, so
       // concurrent calls cannot both slip under a limit.
+
+      // A drifted / poisoned / unverifiable tool definition: deny in enforce mode.
+      if (integrity.blocked !== undefined && this.#pinning?.mode === "enforce") {
+        const { code, reason } = integrity.blocked;
+        this.#breaker.recordDecision("deny", tool);
+        await this.#audit({
+          ...base,
+          eventType: "tool_integrity",
+          policyHash: this.#o.loaded.policyHash,
+          effect: "deny",
+          matchedRuleId: null,
+          reason: `${code}: ${reason}`.slice(0, 2000),
+          arguments: redactedArgs,
+          ...ifcFields(session),
+        });
+        // The agent gets no excerpt of the (possibly hostile) definition text; the details are in the audit log.
+        return deniedResult(`GateZero denied this tool call (${code}): ${integrityMessage(code, tool)}. requestId: ${requestId}`);
+      }
 
       // Delegation: who is acting, and may they act on this tool at all?
       const delegation = this.#checkDelegation(tool, ctx.delegation);
@@ -772,6 +954,23 @@ export class Gateway {
     if (typeof written !== "object" || written === null) return undefined;
     const { seq, entryHash } = written as { seq?: unknown; entryHash?: unknown };
     return typeof seq === "number" && typeof entryHash === "string" ? { seq, entryHash } : undefined;
+  }
+}
+
+/** Agent-facing explanation of an integrity block (no definition text). */
+function integrityMessage(code: ToolIntegrityCode, tool: string): string {
+  const name = JSON.stringify(tool.slice(0, 80));
+  switch (code) {
+    case "TOOL_SCHEMA_DRIFT":
+      return `the definition of tool ${name} no longer matches its pinned schema hash (possible rug-pull)`;
+    case "TOOL_POISONING_DETECTED":
+      return `the definition of tool ${name} contains hidden instructions (tool poisoning)`;
+    case "TOOL_SCHEMA_UNVERIFIED":
+      return `the definition of tool ${name} could not be verified (fail-closed)`;
+    default: {
+      const unreachable: never = code;
+      return `tool integrity check failed (${String(unreachable)})`;
+    }
   }
 }
 

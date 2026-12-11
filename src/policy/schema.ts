@@ -13,6 +13,7 @@ import { z } from "zod";
 import { DETECTOR_NAMES } from "../audit/detectors.js";
 import { TaintLabelSchema } from "../ifc/session.js";
 import { MAX_GLOB_PATTERN_LENGTH } from "./glob.js";
+import { TOOL_PIN_PATTERN } from "./toolpin.js";
 
 /** Path segments / record keys that must never be used as object keys. */
 export const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
@@ -266,6 +267,43 @@ export const CredentialSourceSchema = z.discriminatedUnion("from", [
 
 const RequireDelegationSchema = z.boolean().default(false);
 
+// --- Tool schema pinning (rug-pull / tool-poisoning protection) -------------
+
+/** `sha256:<64 lowercase hex>` digest of a tool's canonical {name, description, inputSchema}. */
+export const ToolPinDigestSchema = z.string().regex(TOOL_PIN_PATTERN, "Must be sha256:<64 lowercase hex> (see `gatezero pin`)");
+
+/** An exact tool name (any printable text, no control characters). */
+const PinnedToolNameSchema = z
+  .string()
+  .min(1)
+  .max(256)
+  .regex(/^[^ -]+$/, "Tool names may not contain control characters")
+  .refine(notForbiddenKey, FORBIDDEN_KEY_MESSAGE);
+
+/** Tool name -> pinned digest. */
+export const ToolPinsSchema = z
+  .record(PinnedToolNameSchema, ToolPinDigestSchema)
+  .refine((pins) => Object.keys(pins).length <= 2000, "At most 2000 pinned tools");
+
+/**
+ * Policy-wide schema pinning. Present (or any server with `schema_pins`) =
+ * every `tools/list` is inspected:
+ * - a pinned tool whose definition hash differs is TOOL_SCHEMA_DRIFT;
+ * - with detect_tool_poisoning, a definition with hidden instructions is
+ *   TOOL_POISONING_DETECTED.
+ * mode "enforce" (default) removes such tools from the listing and denies
+ * every call to them; "warn" only audits.
+ */
+export const SchemaPinningSchema = z.strictObject({
+  mode: z.enum(["enforce", "warn"]).default("enforce"),
+  /** Pins that apply to every server (per-server `schema_pins` take precedence). */
+  pins: ToolPinsSchema.default({}),
+  detect_tool_poisoning: z.boolean().default(true),
+});
+
+export type SchemaPinning = z.infer<typeof SchemaPinningSchema>;
+export type SchemaPinningMode = SchemaPinning["mode"];
+
 /** Local stdio server, spawned by GateZero (the default transport). */
 export const StdioServerSchema = z.strictObject({
   transport: z.literal("stdio"),
@@ -278,6 +316,8 @@ export const StdioServerSchema = z.strictObject({
    * (`_meta.gatezero.delegation`) rooted in a trusted key. Default false.
    */
   require_delegation: RequireDelegationSchema,
+  /** Exact tool definition pins for this server (`gatezero pin`); enables schema pinning. */
+  schema_pins: ToolPinsSchema.optional(),
 });
 
 // --- Remote Streamable HTTP servers ----------------------------------------
@@ -367,6 +407,8 @@ export const HttpServerSchema = z.strictObject({
       }
     }),
   require_delegation: RequireDelegationSchema,
+  /** Exact tool definition pins for this server (`gatezero pin`); enables schema pinning. */
+  schema_pins: ToolPinsSchema.optional(),
 });
 
 /**
@@ -517,6 +559,8 @@ export const PolicySchema = z
     isolate_untrusted_flow: z.boolean().optional(),
     /** Policy-wide default for rules without their own `on_tainted` (default "deny"). */
     on_tainted: OnTaintedSchema.optional(),
+    /** Tool schema pinning & tool-poisoning detection (rug-pull protection). */
+    schema_pinning: SchemaPinningSchema.optional(),
   })
   .superRefine((policy, ctx) => {
     const seen = new Set<string>();

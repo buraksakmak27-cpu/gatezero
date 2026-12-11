@@ -40,6 +40,9 @@
  *   gatezero kill-switch reset --actor <name> --url <url> [--token-env <ENV>]
  *   gatezero learn --server <serverId> --out <policy.yaml> [--force] [--passthrough]
  *                [--credential-env <ENV>]... -- <command> [args...]
+ *   gatezero scan [path] [--config <file>]... [--json] [--strict] [--probe]
+ *                [--fix [--out-dir <dir>] [--force]]
+ *   gatezero pin (--policy <path> --server <id> [--update] | --server <id> [--credential-env <ENV>]... -- <command> [args...])
  *   gatezero approve list --url <url> [--token-env <ENV>]
  *   gatezero approve decide <id> (--allow | --deny) --approver <name> --url <url>
  *                [--token-env <ENV>] [--comment <text>]
@@ -81,6 +84,24 @@ import { loadPolicyFromFile } from "./policy/loader.js";
 import type { Policy } from "./policy/schema.js";
 import { connectDownstream, type DownstreamConnection } from "./proxy/downstream.js";
 import { createGatewayServer, Gateway } from "./proxy/gateway.js";
+import { Document, parseDocument } from "yaml";
+import { resolveCredentials } from "./config/secrets.js";
+import { parsePolicy } from "./policy/loader.js";
+import { StdioServerSchema, ToolPinsSchema } from "./policy/schema.js";
+import { detectToolPoisoning, summarizePoisoning } from "./policy/poisoning.js";
+import { toolSchemaDigest } from "./policy/toolpin.js";
+import {
+  FIX_POLICY_FILE,
+  FIX_WRAPPER_FILE,
+  FixFileExistsError,
+  generateFix,
+  hasBlockingFindings,
+  renderJson,
+  renderText,
+  runScan,
+  writeFix,
+} from "./scan/index.js";
+import { homedir } from "node:os";
 import { VERSION } from "./version.js";
 import { isLoopbackHost, startHttpGateway, type HttpGateway } from "./proxy/http-gateway.js";
 import { verifyActionReceipt } from "./receipts/receipt.js";
@@ -144,6 +165,12 @@ Usage:
   gatezero approve list --url <url> [--token-env <ENV>]
   gatezero approve decide <id> (--allow | --deny) --approver <name> --url <url>
                [--token-env <ENV>] [--comment <text>]
+  gatezero scan [path] [--config <file>]... [--json] [--strict] [--probe]
+               [--fix [--out-dir <dir>] [--force]]
+               Read-only security scan of local MCP client configs (see gatezero scan --help)
+  gatezero pin --policy <path> --server <id> [--update]
+  gatezero pin --server <id> [--credential-env <ENV>]... -- <command> [args...]
+               Print (or write) exact sha256 tool schema pins for a downstream server
 
 The approval token is read from --token-env / --approval-token-env
 (default ${DEFAULT_TOKEN_ENV}).
@@ -448,6 +475,10 @@ async function startGatewayStack(values: GatewayFlagValues, io: CliIO, log: (mes
 
   log(`GateZero ${VERSION} | policy ${policy.name} (sha256 ${loaded.policyHash.slice(0, 16)}...) | server ${serverId}`);
   log(`audit log: ${audit.path} (resuming at seq ${audit.seq})`);
+  const pinning = gateway.schemaPinning;
+  if (pinning !== undefined) {
+    log(`tool schema pinning: ${pinning.mode} | ${pinning.pins.size} pinned tool(s) | poisoning detection ${pinning.detectPoisoning ? "on" : "off"}`);
+  }
   log(`approval server: ${approvalApi.url}`);
   log(`web console: ${approvalApi.url}/ (paste the approval token to unlock)`);
   if (slackSigningSecret !== undefined) {
@@ -1364,6 +1395,234 @@ async function learnCommand(args: readonly string[], io: CliIO): Promise<number>
 }
 
 // ---------------------------------------------------------------------------
+// scan
+// ---------------------------------------------------------------------------
+
+const SCAN_USAGE = `gatezero scan - read-only security scanner for local MCP client configs
+
+Usage:
+  npx gatezero-core scan [path] [options]
+
+  With no path, scans the current directory (.mcp.json, .cursor/mcp.json,
+  .vscode/mcp.json) and the user-level configs of Claude Desktop, Claude Code,
+  Cursor and Windsurf. A path may be a config file or a project directory.
+
+Options:
+  --config <file>     Scan this config file (repeatable; disables auto-discovery)
+  --json              Machine-readable JSON report on stdout
+  --strict            Exit with code 1 if any CRITICAL or HIGH finding is reported
+  --probe             Start each stdio server, read its tools/list (no tool is ever
+                      called), detect tool poisoning and print exact schema pins.
+                      EXECUTES the configured commands: off by default.
+  --probe-timeout <ms>  Per-server probe timeout (default 20000)
+  --fix               Write ${FIX_POLICY_FILE} (fail-closed policy for the discovered
+                      servers) and ${FIX_WRAPPER_FILE} (the same servers wrapped by
+                      gatezero run). Never modifies your existing configs.
+  --out-dir <dir>     Where --fix writes its files (default: current directory)
+  --force             Let --fix overwrite its own output files
+  -h, --help          Show this help
+
+Checks: PLAINTEXT_SECRET_IN_CONFIG, UNPINNED_SUPPLY_CHAIN, LETHAL_TAINT_COMBO,
+UNBOUNDED_PRIVILEGED_TOOL (+ TOOL_POISONING_DETECTED with --probe).
+Secret values are never printed (masked as sk-***, [REDACTED]).
+`;
+
+function scanEnv(io: CliIO): { cwd: string; home: string; platform: NodeJS.Platform; appData?: string; xdgConfigHome?: string } {
+  const platform = process.platform;
+  const home = (platform === "win32" ? io.env["USERPROFILE"] : io.env["HOME"]) ?? io.env["HOME"] ?? homedir();
+  return {
+    cwd: process.cwd(),
+    home,
+    platform,
+    ...(io.env["APPDATA"] !== undefined ? { appData: io.env["APPDATA"] } : {}),
+    ...(io.env["XDG_CONFIG_HOME"] !== undefined ? { xdgConfigHome: io.env["XDG_CONFIG_HOME"] } : {}),
+  };
+}
+
+async function scanCommand(args: readonly string[], io: CliIO): Promise<number> {
+  const { values, positionals } = parse(
+    args,
+    {
+      config: { type: "string", multiple: true },
+      json: { type: "boolean" },
+      strict: { type: "boolean" },
+      probe: { type: "boolean" },
+      "probe-timeout": { type: "string" },
+      fix: { type: "boolean" },
+      "out-dir": { type: "string" },
+      force: { type: "boolean" },
+      help: { type: "boolean", short: "h" },
+    },
+    true,
+  );
+  if (values.help === true) {
+    io.stdout.write(SCAN_USAGE);
+    return 0;
+  }
+  if (positionals.length > 1) throw new UsageError("scan takes at most one path");
+  const timeoutText = values["probe-timeout"];
+  if (timeoutText !== undefined && (!/^\d+$/.test(timeoutText) || Number(timeoutText) < 100)) throw new UsageError(`Invalid --probe-timeout: ${timeoutText}`);
+  const env = scanEnv(io);
+  const json = values.json === true;
+
+  const { report, configs } = await runScan(env, {
+    ...(values.config !== undefined ? { configs: values.config } : {}),
+    ...(positionals[0] !== undefined ? { path: positionals[0] } : {}),
+    probe: values.probe === true,
+    ...(timeoutText !== undefined ? { probeTimeoutMs: Number(timeoutText) } : {}),
+  });
+
+  const color = !json && (io.stdout as { isTTY?: boolean }).isTTY === true && io.env["NO_COLOR"] === undefined;
+  io.stdout.write(json ? renderJson(report) : renderText(report, { color, home: env.home, suggestFix: values.fix !== true }));
+
+  if (values.fix === true) {
+    const outDir = resolve(values["out-dir"] ?? env.cwd);
+    const policyPath = join(outDir, FIX_POLICY_FILE);
+    const wrapperPath = join(outDir, FIX_WRAPPER_FILE);
+    const log = (line: string): void => void (json ? io.stderr : io.stdout).write(`${line}\n`);
+    let fix;
+    try {
+      fix = generateFix({ configs, probes: report.probes, policyPath });
+    } catch (err: unknown) {
+      log(`--fix: ${errorMessage(err)}`);
+      return 1;
+    }
+    if (fix.servers.length === 0) {
+      log("--fix: no unwrapped MCP servers found; nothing to generate.");
+    } else {
+      try {
+        await mkdir(outDir, { recursive: true });
+        await writeFix(fix, { policy: policyPath, wrapper: wrapperPath }, values.force === true);
+      } catch (err: unknown) {
+        log(`--fix: ${err instanceof FixFileExistsError ? err.message : `cannot write: ${errorMessage(err)}`}`);
+        return 1;
+      }
+      log(`  --fix wrote:`);
+      log(`    ${policyPath}   fail-closed policy for ${fix.servers.length} server(s): ${fix.servers.map((s) => s.id).join(", ")}`);
+      log(`    ${wrapperPath}   the same servers wrapped by \`gatezero run\` (copy into your client config)`);
+      for (const note of fix.notes) log(`    note: ${note}`);
+      log(`  Your original MCP configs were not modified.`);
+      log("");
+    }
+  }
+  return values.strict === true && hasBlockingFindings(report) ? 1 : 0;
+}
+
+// ---------------------------------------------------------------------------
+// pin
+// ---------------------------------------------------------------------------
+
+async function pinCommand(args: readonly string[], io: CliIO): Promise<number> {
+  const { values, positionals } = parse(
+    args,
+    {
+      policy: { type: "string" },
+      server: { type: "string" },
+      update: { type: "boolean" },
+      "credential-env": { type: "string", multiple: true },
+      timeout: { type: "string" },
+    },
+    true,
+  );
+  const serverId = required(values.server, "--server");
+  const log = (message: string): void => void io.stderr.write(`[gatezero pin] ${message}\n`);
+  const timeoutMs = values.timeout !== undefined ? Number(values.timeout) : 30_000;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 100) throw new UsageError(`Invalid --timeout: ${values.timeout ?? ""}`);
+  if (values.update === true && values.policy === undefined) throw new UsageError("--update needs --policy");
+
+  let downstream: DownstreamConnection;
+  let policyPath: string | undefined;
+  if (values.policy !== undefined) {
+    if (positionals.length > 0) throw new UsageError("give either --policy or a command after --, not both");
+    policyPath = resolve(values.policy);
+    const loaded = await loadPolicyFromFile(policyPath);
+    if (!loaded.ok) {
+      log(loaded.error.message);
+      return 1;
+    }
+    const { policy } = loaded.value;
+    const server = Object.hasOwn(policy.servers, serverId) ? policy.servers[serverId] : undefined;
+    if (server === undefined) {
+      log(`server "${serverId}" is not defined in the policy`);
+      return 1;
+    }
+    try {
+      const secrets = await resolveServerCredentials(policy, serverId, { baseDir: dirname(policyPath), env: io.env });
+      downstream = await connectDownstream({ config: server, secrets, parentEnv: io.env, stderr: "ignore" });
+    } catch (err: unknown) {
+      log(`cannot connect to "${serverId}": ${err instanceof SecretResolutionError ? err.message : errorMessage(err)}`);
+      return 1;
+    }
+  } else {
+    const [command, ...commandArgs] = positionals;
+    if (command === undefined) throw new UsageError("pin needs --policy <path> or the server command after --");
+    const credentials = Object.fromEntries((values["credential-env"] ?? []).map((name) => [name, { from: "env", key: name }]));
+    const parsed = StdioServerSchema.safeParse({ transport: "stdio", command, args: commandArgs, credentials });
+    if (!parsed.success) throw new UsageError(`invalid server command or --credential-env: ${parsed.error.issues[0]?.message ?? "invalid"}`);
+    try {
+      const secrets = await resolveCredentials(parsed.data.credentials, { env: io.env });
+      downstream = await connectDownstream({ config: parsed.data, secrets, parentEnv: io.env, stderr: "ignore" });
+    } catch (err: unknown) {
+      log(`cannot start the server: ${err instanceof SecretResolutionError ? err.message : errorMessage(err)}`);
+      return 1;
+    }
+  }
+
+  const pins: Record<string, string> = {};
+  const poisoned: string[] = [];
+  const skipped: string[] = [];
+  try {
+    let cursor: string | undefined;
+    for (let page = 0; page < 100; page++) {
+      const result = await downstream.listTools(cursor !== undefined ? { cursor } : undefined, { timeoutMs });
+      for (const tool of result.tools) {
+        const findings = detectToolPoisoning(tool);
+        if (findings.length > 0) {
+          poisoned.push(tool.name);
+          log(`WARNING: TOOL_POISONING_DETECTED in ${JSON.stringify(tool.name.slice(0, 80))}: ${summarizePoisoning(findings)}`);
+          continue;
+        }
+        if (!ToolPinsSchema.safeParse({ [tool.name]: "sha256:" + "0".repeat(64) }).success) {
+          skipped.push(tool.name.slice(0, 80));
+          continue;
+        }
+        pins[tool.name] = toolSchemaDigest(tool);
+      }
+      cursor = result.nextCursor;
+      if (cursor === undefined) break;
+    }
+  } catch (err: unknown) {
+    log(`tools/list failed: ${errorMessage(err)}`);
+    return 1;
+  } finally {
+    await downstream.close().catch(() => undefined);
+  }
+  if (skipped.length > 0) log(`skipped (name cannot be pinned): ${skipped.map((n) => JSON.stringify(n)).join(", ")}`);
+  if (poisoned.length > 0) log(`${poisoned.length} poisoned tool(s) NOT pinned (they stay blocked by detect_tool_poisoning): ${poisoned.map((n) => JSON.stringify(n.slice(0, 80))).join(", ")}`);
+
+  const sortedPins = Object.fromEntries(Object.keys(pins).sort().map((k) => [k, pins[k]]));
+  if (values.update === true && policyPath !== undefined) {
+    const text = await readFile(policyPath, "utf8");
+    const doc = parseDocument(text, { version: "1.2", schema: "core", uniqueKeys: true, merge: false });
+    doc.setIn(["servers", serverId, "schema_pins"], doc.createNode(sortedPins));
+    if (!doc.has("schema_pinning")) doc.set("schema_pinning", doc.createNode({ mode: "enforce", detect_tool_poisoning: true }));
+    const updated = doc.toString({ lineWidth: 0 });
+    const check = parsePolicy(updated);
+    if (!check.ok) {
+      log(`updated policy would be invalid; not written: ${check.error.message}`);
+      return 1;
+    }
+    await writeFile(policyPath, updated, "utf8");
+    log(`pinned ${Object.keys(sortedPins).length} tool(s) in ${policyPath} (servers.${serverId}.schema_pins)`);
+  } else {
+    const snippet = new Document({ schema_pinning: { mode: "enforce", detect_tool_poisoning: true }, servers: { [serverId]: { schema_pins: sortedPins } } });
+    snippet.commentBefore = ` gatezero pin: ${Object.keys(sortedPins).length} tool(s) of server "${serverId}"; merge into your policy.yaml`;
+    io.stdout.write(snippet.toString({ lineWidth: 0 }));
+  }
+  return poisoned.length > 0 ? 1 : 0;
+}
+
+// ---------------------------------------------------------------------------
 // approve
 // ---------------------------------------------------------------------------
 
@@ -1507,6 +1766,10 @@ export async function main(argv: readonly string[], io: CliIO = defaultIO()): Pr
         return await killSwitchCommand(args, io);
       case "learn":
         return await learnCommand(args, io);
+      case "scan":
+        return await scanCommand(args, io);
+      case "pin":
+        return await pinCommand(args, io);
       case "--version":
       case "version":
         io.stdout.write(`${VERSION}\n`);

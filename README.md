@@ -92,6 +92,7 @@ It reads (never modifies, never executes) the MCP configs of Claude Desktop, Cla
 | Zero-config local MCP security scanner (secrets, taint combos, unpinned packages, unbounded tools) | `scan` (`npx gatezero-core scan`), `scan --fix`, `scan --probe` |
 | Tool schema pinning & rug-pull / tool-poisoning protection | `schema_pinning:` policy block, `pin` |
 | Zero standing secrets: OAuth 2.1 scoped token broker (client credentials, RFC 8693 token exchange) + encrypted local vault | `broker:` policy block, `broker_auth` rules, `vault set / list / remove` |
+| Ed25519-signed AIUC-1 / EU DORA / SOC 2 evidence bundle with offline verifier | `compliance export / verify` |
 | Draft policy generator from observed tool names | `learn` |
 | One-click approvals: local web console + signed Slack buttons | `run` / `serve` with `--slack-*` flags |
 | stdio and Streamable HTTP, both towards the agent and towards the server | `run` (stdio), `serve` (HTTP), `transport: http` in the policy |
@@ -579,6 +580,21 @@ rules:
 - It is registered with the scrubber before the call goes out: if the server echoes it, the agent sees `[REDACTED:broker_token]`. The audit log records `broker_token_issued` / `broker_scope_denied` / `broker_taint_revoked` with the token's SHA-256 fingerprint, provider, scopes and TTL, never the token.
 - When a session is tainted by untrusted data, its cached tokens are evicted (and revoked at `revocation_url`, RFC 7009), and it gets no further credentials (`BROKER_TAINTED_SESSION`) unless the binding says `allow_tainted_session: true` or a human declassified the call; those tokens are single-use.
 - `GATEZERO_*` variables (vault passphrase, `GATEZERO_SECRET_*`) are host-only: they are stripped from every downstream process environment. PKCE (S256, RFC 7636) helpers are in `src/broker/pkce.ts` for interactive flows.
+
+## Compliance & Cyber-Insurance Evidence Pack (AIUC-1, EU DORA, SOC 2)
+
+Turn the artifacts GateZero already produces (the policy, the signed hash-chained audit log, ActionReceipts, ReversalReceipts and RemediationClaims) into one **Ed25519-signed, offline-verifiable evidence bundle** for auditors and underwriters:
+
+```bash
+gatezero compliance export --policy policy.yaml --audit audit.jsonl --receipts ./receipts   --key gatezero.key --framework all --out evidence.json --markdown evidence.md --strict
+gatezero compliance verify evidence.json --public-key gatezero.pub     # exit 0 valid, 1 tampered/invalid
+```
+
+- 18 controls: **AIUC-1.1–1.6** (data-flow isolation, spend envelopes, human oversight, tool integrity, zero standing secrets, reversible accountability), **DORA Art. 6, 9, 10, 11, 17, 28** and **SOC 2 CC6.1, CC6.6, CC6.7, CC7.2, CC7.3, CC8.1**.
+- Each control is `evidenced` (configured, bound to the policy hash and, for runtime controls, backed by a verified audit log), `partial` or `not_configured`, with machine-verifiable metrics (`policyHash`, `auditChainValid`, `signedReceiptsCount`, `blockedEventsByCode`, `pinnedToolsCount`, `redactionCount`, …) and one-line remediation gaps. Evaluation is deterministic: the same inputs give a byte-identical signed bundle.
+- The bundle holds counts, hashes and policy identifiers only: never tool arguments, results, decision reasons or secrets. A tampered audit log is reported (`auditChainValid: false`, failing line) and downgrades every control that relies on it; `--strict` then exits 1.
+- `verify` checks the canonical `bundleDigest`, the Ed25519 signature (pinned with `--public-key`) and the bundle's internal consistency; a single changed byte is rejected. Unsigned bundles are refused unless `--allow-unsigned`.
+- **Scope:** GateZero evidences technical runtime controls of agent tool calls only. It is not a certification and does not replace organizational, HR, physical or vendor-management audits; the control mapping is GateZero's own reading aid, not an official crosswalk.
 
 ## Generating a draft policy (`gatezero learn`)
 

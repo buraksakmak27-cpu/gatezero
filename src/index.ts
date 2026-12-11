@@ -14,3 +14,4 @@ export * from "./ifc/index.js";
 export * from "./accountability/index.js";
 export { main, VERSION, type CliIO } from "./cli.js";
 export * from "./verify/index.js";
+export * from "./compliance/index.js";

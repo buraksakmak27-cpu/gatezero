@@ -27,6 +27,9 @@
  *                [--amount-minor <n> --currency <CUR>] [--reversal <reversal.json>] [--out <claim.json>]
  *   gatezero verify-reversal --file <reversal.json> --public-key <pub.pem> [--receipt <receipt.json>]
  *   gatezero verify-claim --file <claim.json> --public-key <pub.pem> [--receipt-public-key <pub.pem>]
+ *   gatezero compliance export --policy <path> [--audit <path>] [--receipts <dir>] [--key <private.pem>]
+ *                [--framework all|aiuc-1,dora,soc2] [--out <bundle.json>] [--markdown <report.md>] [--strict]
+ *   gatezero compliance verify <bundle.json> [--public-key <pub.pem>] [--allow-unsigned]
  *   gatezero token mint --signing-key <root.key> --principal <id> --subject <agent>
  *                --subject-key <agent.pub> --servers <a,b> --tools <x,y>
  *                (--ttl <seconds> | --expires-at <iso>) [--max-depth <n>] [--out <chain.json>]
@@ -114,6 +117,15 @@ import {
   vaultPathFrom,
 } from "./broker/index.js";
 import { VERSION } from "./version.js";
+import {
+  ComplianceError,
+  formatComplianceMarkdown,
+  generateComplianceBundle,
+  parseFrameworkList,
+  serializeComplianceBundle,
+  verifyComplianceBundle,
+  MAX_COMPLIANCE_BUNDLE_BYTES,
+} from "./compliance/index.js";
 import { isLoopbackHost, startHttpGateway, type HttpGateway } from "./proxy/http-gateway.js";
 import { verifyActionReceipt } from "./receipts/receipt.js";
 import { BudgetLedger, formatMinor } from "./budget/ledger.js";
@@ -202,6 +214,11 @@ Usage:
                Encrypted local secret vault (AES-256-GCM + scrypt, default ~/.gatezero/vault.enc).
                The value is read from stdin (or --from-env) and never printed. Passphrase from
                ${VAULT_PASSPHRASE_ENV}; reference secrets as { from: vault, name: <name> }.
+  gatezero compliance export --policy <path> [--audit <audit.jsonl>] [--receipts <dir>]
+               [--key <private.pem> | --key-env <ENV>] [--public-key <pub.pem>]
+               [--framework all|aiuc-1,dora,soc2] [--out <bundle.json>] [--markdown <report.md>] [--strict]
+               Ed25519-signed AIUC-1 / EU DORA / SOC 2 evidence bundle (technical controls only)
+  gatezero compliance verify <bundle.json> [--public-key <pub.pem>] [--allow-unsigned]
 
 The approval token is read from --token-env / --approval-token-env
 (default ${DEFAULT_TOKEN_ENV}).
@@ -1855,6 +1872,126 @@ async function approveCommand(args: readonly string[], io: CliIO): Promise<numbe
 }
 
 // ---------------------------------------------------------------------------
+// compliance
+// ---------------------------------------------------------------------------
+
+async function complianceCommand(args: readonly string[], io: CliIO): Promise<number> {
+  const [action, ...rest] = args;
+  try {
+    switch (action) {
+      case "export":
+        return await complianceExport(rest, io);
+      case "verify":
+        return await complianceVerify(rest, io);
+      default:
+        throw new UsageError("compliance needs a subcommand: export | verify");
+    }
+  } catch (err: unknown) {
+    if (err instanceof ComplianceError) {
+      io.stderr.write(`[gatezero compliance] ${err.message}\n`);
+      return 1;
+    }
+    throw err;
+  }
+}
+
+async function complianceExport(args: readonly string[], io: CliIO): Promise<number> {
+  const { values } = parse(args, {
+    policy: { type: "string" },
+    audit: { type: "string" },
+    receipts: { type: "string" },
+    key: { type: "string" },
+    "key-env": { type: "string" },
+    "public-key": { type: "string" },
+    framework: { type: "string" },
+    out: { type: "string" },
+    markdown: { type: "string" },
+    strict: { type: "boolean" },
+  });
+  const policyPath = resolve(required(values.policy, "--policy"));
+  if (values.key !== undefined && values["key-env"] !== undefined) throw new UsageError("Use only one of --key or --key-env");
+  let frameworks;
+  try {
+    frameworks = parseFrameworkList(values.framework ?? "all");
+  } catch (err: unknown) {
+    throw new UsageError(errorMessage(err));
+  }
+  const signingKey =
+    values.key !== undefined
+      ? await loadSigningKey({ from: "file", key: resolve(values.key) })
+      : values["key-env"] !== undefined
+        ? await loadSigningKey({ from: "env", key: values["key-env"] }, { env: io.env })
+        : undefined;
+  const bundle = await generateComplianceBundle({
+    policyPath,
+    auditPath: values.audit !== undefined ? resolve(values.audit) : undefined,
+    receiptsDir: values.receipts !== undefined ? resolve(values.receipts) : undefined,
+    signingKey,
+    publicKeyPem: values["public-key"] !== undefined ? await readTextFile(resolve(values["public-key"]), "public key", 16 * 1024) : undefined,
+    frameworks,
+    generatorVersion: VERSION,
+  });
+  const json = serializeComplianceBundle(bundle);
+  if (values.out !== undefined) await writeFile(resolve(values.out), json, "utf8");
+  else io.stdout.write(json);
+  if (values.markdown !== undefined) await writeFile(resolve(values.markdown), formatComplianceMarkdown(bundle), "utf8");
+
+  const log = (line: string): void => void io.stderr.write(`[gatezero compliance] ${line}\n`);
+  for (const r of bundle.results) log(`${r.framework}: ${r.summary.evidenced} evidenced, ${r.summary.partial} partial, ${r.summary.not_configured} not configured`);
+  const a = bundle.audit;
+  log(`audit log: ${!a.provided ? "not supplied" : a.chainValid ? `verified (${a.entryCount} entries, signatures ${a.signatureStatus ?? "n/a"})` : `FAILED verification at line ${a.failedLine ?? "?"}`}`);
+  log(`bundle: ${bundle.signature !== null ? `signed by key ${bundle.keyId ?? "?"}` : "UNSIGNED (pass --key to sign)"}, digest ${bundle.bundleDigest}`);
+  if (values.out !== undefined) log(`written to ${resolve(values.out)}`);
+  if (values.markdown !== undefined) log(`markdown report written to ${resolve(values.markdown)}`);
+
+  if (values.strict === true) {
+    const missing = bundle.results.flatMap((r) => r.controls.filter((c) => c.status === "not_configured").map((c) => c.id));
+    if (!a.chainValid || missing.length > 0) {
+      log(`--strict: ${!a.chainValid ? "audit chain not verified" : ""}${!a.chainValid && missing.length > 0 ? "; " : ""}${missing.length > 0 ? `not configured: ${missing.join(", ")}` : ""}`);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+async function complianceVerify(args: readonly string[], io: CliIO): Promise<number> {
+  const { values, positionals } = parse(args, { "public-key": { type: "string" }, "allow-unsigned": { type: "boolean" } }, true);
+  const [file, ...extra] = positionals;
+  if (file === undefined || extra.length > 0) throw new UsageError("compliance verify needs exactly one <bundle.json>");
+  const path = resolve(file);
+  const text = await readTextFile(path, "compliance bundle", MAX_COMPLIANCE_BUNDLE_BYTES);
+  const publicKey = values["public-key"] !== undefined ? await readTextFile(resolve(values["public-key"]), "public key", 16 * 1024) : undefined;
+  const result = verifyComplianceBundle(text, publicKey);
+  if (!result.valid) {
+    io.stdout.write(`INVALID: compliance bundle failed verification\n  bundle: ${path}\n  reason: ${result.reason}\n`);
+    return 1;
+  }
+  if (result.trust === "unsigned" && values["allow-unsigned"] !== true) {
+    io.stdout.write(`INVALID: compliance bundle is unsigned (its digest proves nothing about who produced it)\n  bundle: ${path}\n  re-export with --key, or pass --allow-unsigned to check internal consistency only\n`);
+    return 1;
+  }
+  const b = result.bundle;
+  const trust = {
+    pinned: "signature verified against the trusted key",
+    self_asserted: "signature verified against the key IN the bundle (pin it with --public-key)",
+    unsigned: "UNSIGNED: digest and internal consistency only",
+  }[result.trust];
+  io.stdout.write(
+    [
+      "OK: compliance bundle is valid",
+      `  bundle:     ${path}`,
+      `  policy:     ${b.policyName} (${b.policyHash})`,
+      `  audit:      ${b.audit.provided ? (b.audit.chainValid ? `chain verified, ${b.audit.entryCount} entries` : `chain FAILED at line ${b.audit.failedLine ?? "?"}`) : "not supplied"}`,
+      ...b.results.map((r) => `  ${r.framework.padEnd(10)}  ${r.summary.evidenced} evidenced, ${r.summary.partial} partial, ${r.summary.not_configured} not configured`),
+      `  trust:      ${result.trust} (${trust})`,
+      `  digest:     ${b.bundleDigest}`,
+      "",
+    ].join("\n"),
+  );
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
@@ -1900,6 +2037,8 @@ export async function main(argv: readonly string[], io: CliIO = defaultIO()): Pr
         return await pinCommand(args, io);
       case "vault":
         return await vaultCommand(args, io);
+      case "compliance":
+        return await complianceCommand(args, io);
       case "--version":
       case "version":
         io.stdout.write(`${VERSION}\n`);

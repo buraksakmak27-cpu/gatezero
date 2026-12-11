@@ -77,6 +77,8 @@ rejected, even if it makes a feature easier to build.
   - `src/receipts/` — Ed25519-signed portable action receipts (hashes only, never raw arguments/results) & offline verifier
   - `src/accountability/` — accountability & reversibility: sealed compensation plans (`$args`/`$result` mapping), exactly-once compensating rollback + reversal ledger, signed ReversalReceipts & RemediationClaims, offline verifiers
   - `src/ifc/`      — deterministic information flow control: per-session taint state machine (`trusted → untrusted`, one-way) & taint provenance schemas
+  - `src/broker/`   — zero standing secrets: OAuth 2.1 scoped token broker (client credentials, RFC 8693), AES-256-GCM vault, PKCE helpers
+  - `src/compliance/` — AIUC-1 / DORA / SOC 2 evidence pack: deterministic control evaluator over policy + verified audit/receipts, Ed25519-signed bundle & offline verifier, Markdown report (counts and hashes only, never arguments or secrets)
 - Unit tests with **Vitest** for every module; security-relevant behavior (fail-closed
   paths, hash-chain verification, approval mismatch/expiry, redaction) must have
   explicit tests in `tests/`.

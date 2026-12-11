@@ -29,7 +29,10 @@ export type SecretIssueCode =
   | "FILE_NOT_REGULAR"
   | "FILE_TOO_LARGE"
   | "FILE_EMPTY"
-  | "HEADER_UNSAFE";
+  | "HEADER_UNSAFE"
+  | "VAULT_UNAVAILABLE"
+  | "VAULT_MISSING"
+  | "BROKER_UNAVAILABLE";
 
 export interface SecretIssue {
   /** Downstream env var the secret was meant for, e.g. GITHUB_PERSONAL_ACCESS_TOKEN. */
@@ -52,6 +55,10 @@ export class SecretResolutionError extends Error {
 export interface SecretResolverOptions {
   /** Environment to read `from: env` secrets from. Defaults to `process.env`. */
   readonly env?: Readonly<Record<string, string | undefined>>;
+  /** Opened GateZero vault for `from: vault` (absent: such credentials fail closed). */
+  readonly vault?: { get(name: string): string | undefined } | undefined;
+  /** Ephemeral-secret broker for `from: broker` (absent: such credentials fail closed). */
+  readonly broker?: { ephemeralSecret(provider: string): string | undefined } | undefined;
   /** Base directory for relative `from: file` paths. Defaults to `process.cwd()`. */
   readonly baseDir?: string;
 }
@@ -98,6 +105,19 @@ async function resolveOne(
     }
     const value = env[source.key] ?? "";
     if (value.trim().length === 0) return fail("ENV_EMPTY", `environment variable ${source.key} is empty`);
+    return { ok: true, value };
+  }
+
+  if (source.from === "vault") {
+    if (options.vault === undefined) return fail("VAULT_UNAVAILABLE", `vault secret ${source.name} needs the GateZero vault (set GATEZERO_VAULT_PASSPHRASE)`);
+    const value = options.vault.get(source.name);
+    if (value === undefined || value.trim().length === 0) return fail("VAULT_MISSING", `vault secret ${source.name} is not in the vault`);
+    return { ok: true, value };
+  }
+
+  if (source.from === "broker") {
+    const value = options.broker?.ephemeralSecret(source.provider);
+    if (value === undefined || value.trim().length === 0) return fail("BROKER_UNAVAILABLE", `broker provider ${source.provider} has no ephemeral secret`);
     return { ok: true, value };
   }
 

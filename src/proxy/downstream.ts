@@ -7,6 +7,7 @@
  *          another origin. Error messages are scrubbed of secret values before
  *          they leave this module.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -26,6 +27,11 @@ import { VERSION } from "../version.js";
 export interface CallOptions {
   readonly signal?: AbortSignal | undefined;
   readonly timeoutMs?: number | undefined;
+  /**
+   * Extra HTTP headers for this one call (credential broker injection).
+   * Only HTTP downstreams support them; a stdio downstream rejects the call.
+   */
+  readonly headers?: Readonly<Record<string, string>> | undefined;
 }
 
 /** What the gateway needs from a downstream server. */
@@ -55,12 +61,25 @@ const toRequestOptions = (options: CallOptions = {}): { signal?: AbortSignal; ti
   ...(options.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
 });
 
+/** Per-call headers, visible only to the fetch calls made while that call is being sent. */
+const callHeaders = new AsyncLocalStorage<Readonly<Record<string, string>>>();
+
+/** fetch that adds the current call's broker headers (if any) on top of the static ones. */
+const fetchWithCallHeaders = (input: string | URL, init?: RequestInit): Promise<Response> => {
+  const extra = callHeaders.getStore();
+  if (extra === undefined) return fetch(input, init);
+  const headers = new Headers(init?.headers);
+  for (const [name, value] of Object.entries(extra)) headers.set(name, value);
+  return fetch(input, { ...init, headers });
+};
+
 function createTransport(options: ConnectDownstreamOptions): Transport {
   const { config } = options;
   if (config.transport === "http") {
     return new StreamableHTTPClientTransport(new URL(config.url), {
       requestInit: { headers: buildHttpHeaders(config, options.secrets), credentials: "omit" },
       redirectPolicy: "same-origin",
+      fetch: fetchWithCallHeaders,
     });
   }
   return new StdioClientTransport({
@@ -93,9 +112,14 @@ export async function connectDownstream(options: ConnectDownstreamOptions): Prom
   return {
     listTools: (params, callOptions) => scrubbed(() => client.listTools(params, toRequestOptions(callOptions))),
     callTool: (name, args, callOptions) =>
-      scrubbed(() =>
-        client.request({ method: "tools/call", params: { name, arguments: args } }, CallToolResultSchema, toRequestOptions(callOptions)),
-      ),
+      scrubbed(() => {
+        const send = (): Promise<CallToolResult> =>
+          client.request({ method: "tools/call", params: { name, arguments: args } }, CallToolResultSchema, toRequestOptions(callOptions));
+        const headers = callOptions?.headers;
+        if (headers === undefined || Object.keys(headers).length === 0) return send();
+        if (options.config.transport !== "http") return Promise.reject(new Error("per-call header injection needs an HTTP downstream (fail-closed)"));
+        return callHeaders.run(headers, send);
+      }),
     close: async () => {
       closing = true;
       await client.close();

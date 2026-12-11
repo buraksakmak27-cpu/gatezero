@@ -29,19 +29,76 @@ function variantsOf(secret: string): string[] {
   return [...variants].filter((v) => v.length > 0);
 }
 
+export const BROKER_TOKEN_MARKER = "[REDACTED:broker_token]";
+
+/** Bound on remembered dynamic secrets (oldest are forgotten first). */
+export const MAX_DYNAMIC_SECRETS = 4096;
+
+/**
+ * Secrets that only exist at runtime (tokens minted by the credential broker).
+ * They are registered BEFORE the call that uses them goes out, so an echo of
+ * the token in the downstream response is already redacted. Shared by the
+ * response scrubber and the gateway's audit path.
+ */
+export class DynamicSecrets {
+  readonly #secrets = new Map<string, string[]>();
+  #needles: string[] = [];
+
+  /** Register a secret (and its common encodings). Values shorter than 8 characters are refused. */
+  add(secret: string): void {
+    if (secret.length < 8 || this.#secrets.has(secret)) return;
+    if (this.#secrets.size >= MAX_DYNAMIC_SECRETS) {
+      const oldest = this.#secrets.keys().next().value;
+      if (oldest !== undefined) this.#secrets.delete(oldest);
+    }
+    this.#secrets.set(secret, variantsOf(secret));
+    this.#needles = [...new Set([...this.#secrets.values()].flat())].sort((a, b) => b.length - a.length);
+  }
+
+  get size(): number {
+    return this.#secrets.size;
+  }
+
+  /** Replace every registered secret in a string. */
+  text(input: string): string {
+    let out = input;
+    for (const needle of this.#needles) {
+      if (out.includes(needle)) out = out.split(needle).join(BROKER_TOKEN_MARKER);
+    }
+    return out;
+  }
+
+  /** Deep copy of a JSON-like value with every string (and key) passed through `text`. */
+  deep<T>(value: T): T {
+    if (this.#needles.length === 0) return value;
+    const walk = (v: unknown, depth: number): unknown => {
+      if (typeof v === "string") return this.text(v);
+      if (typeof v !== "object" || v === null || depth > MAX_DEPTH) return v;
+      if (Array.isArray(v)) return v.map((item) => walk(item, depth + 1));
+      const out: Record<string, unknown> = {};
+      for (const key of Object.keys(v)) {
+        Object.defineProperty(out, this.text(key), { value: walk((v as Record<string, unknown>)[key], depth + 1), enumerable: true, writable: true, configurable: true });
+      }
+      return out;
+    };
+    return walk(value, 0) as T;
+  }
+}
+
 export type Scrubber = {
   (value: unknown): unknown;
   text(value: string): string;
 };
 
-export function createResponseScrubber(secrets: ResolvedSecrets, detectors: readonly DetectorName[]): Scrubber {
+export function createResponseScrubber(secrets: ResolvedSecrets, detectors: readonly DetectorName[], dynamic?: DynamicSecrets): Scrubber {
   // Longest first, so a secret that contains another secret is fully replaced.
   const needles = [...new Set(Object.values(secrets).flatMap(variantsOf))].sort((a, b) => b.length - a.length);
   const enabled = new Set(detectors);
 
   const text = (input: string): string => {
     if (input.length > MAX_SCRUB_STRING_LENGTH) return "[REDACTED:too_long]";
-    let out = input;
+    // Broker tokens first: they are the most specific (and may embed a static secret prefix).
+    let out = dynamic !== undefined ? dynamic.text(input) : input;
     for (const needle of needles) {
       if (out.includes(needle)) out = out.split(needle).join(CREDENTIAL_MARKER);
     }

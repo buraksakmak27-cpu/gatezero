@@ -14,6 +14,7 @@ import { DETECTOR_NAMES } from "../audit/detectors.js";
 import { TaintLabelSchema } from "../ifc/session.js";
 import { MAX_GLOB_PATTERN_LENGTH } from "./glob.js";
 import { TOOL_PIN_PATTERN } from "./toolpin.js";
+import { VaultSecretNameSchema } from "../broker/vault.js";
 
 /** Path segments / record keys that must never be used as object keys. */
 export const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
@@ -44,6 +45,24 @@ const EnvVarNameSchema = z
   .min(1)
   .max(128)
   .regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "Must be a valid environment variable name")
+  .refine(notForbiddenKey, FORBIDDEN_KEY_MESSAGE);
+
+/**
+ * Name of an env var GIVEN TO a downstream server. `GATEZERO_*` is reserved
+ * for GateZero's own host-only variables (vault passphrase, GATEZERO_SECRET_*),
+ * which are never passed to downstream processes.
+ */
+const DownstreamEnvNameSchema = EnvVarNameSchema.refine(
+  (name) => !name.toUpperCase().startsWith("GATEZERO_"),
+  "GATEZERO_* variables are host-only and are never passed to downstream servers",
+);
+
+/** Provider ids of the credential broker. */
+export const BrokerProviderIdSchema = z
+  .string()
+  .min(1)
+  .max(64)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9_.-]*$/, "Provider ids may contain only letters, digits, '_', '.' and '-'")
   .refine(notForbiddenKey, FORBIDDEN_KEY_MESSAGE);
 
 /** Glob pattern for tool names: MCP tool-name characters plus `*` and `?`. */
@@ -241,12 +260,50 @@ const accountabilityFields = {
   compensation: CompensationSpecSchema.optional(),
 };
 
+// --- Credential broker binding ---------------------------------------------
+
+/** RFC 6749 scope-token: printable ASCII except space, '"' and '\\'. */
+export const OAuthScopeSchema = z
+  .string()
+  .min(1)
+  .max(256)
+  .regex(/^[\x21\x23-\x5B\x5D-\x7E]+$/, "Must be an RFC 6749 scope token (printable ASCII, no spaces, quotes or backslashes)");
+
+/**
+ * Per-rule credential binding: after the call is authorized, GateZero obtains
+ * a credential from `provider` (an OAuth 2.1 token narrowed to `scopes`, or an
+ * ephemeral secret) and injects it into this one downstream call:
+ * - header: as an HTTP request header (`name`, default Authorization; prefix
+ *   default "Bearer "): only for `transport: http` servers;
+ * - arg: as the tool argument `name` (default access_token; prefix default "").
+ * The agent never sees the credential; it is not in the audit log either.
+ * (Per-process env injection of an ephemeral secret is a server credential:
+ * `credentials: { NAME: { from: broker, provider } }`.)
+ */
+export const BrokerAuthSchema = z.strictObject({
+  provider: BrokerProviderIdSchema,
+  /** Requested scopes: must be a subset of the provider's allowed_scopes (else BROKER_SCOPE_DENIED). */
+  scopes: z.array(OAuthScopeSchema).max(64).default([]),
+  inject_as: z.enum(["header", "arg"]),
+  name: z.string().min(1).max(128).regex(/^[A-Za-z0-9_.-]+$/, "Must be a header or argument name").refine(notForbiddenKey, FORBIDDEN_KEY_MESSAGE).optional(),
+  prefix: z.string().max(64).regex(/^[ -~]*$/, "Printable ASCII only").optional(),
+  /** Never reuse a cached token: mint one for this call only. */
+  single_use: z.boolean().default(false),
+  /** Allow minting (always single-use) for a tainted session. Default false: BROKER_TAINTED_SESSION. */
+  allow_tainted_session: z.boolean().default(false),
+});
+
+export type BrokerAuth = z.infer<typeof BrokerAuthSchema>;
+
+const brokerFields = { broker_auth: BrokerAuthSchema.optional() };
+
 export const DenyRuleSchema = z.strictObject({ ...ruleBase, effect: z.literal("deny") });
-export const AllowRuleSchema = z.strictObject({ ...ruleBase, ...flowFields, ...accountabilityFields, effect: z.literal("allow") });
+export const AllowRuleSchema = z.strictObject({ ...ruleBase, ...flowFields, ...accountabilityFields, ...brokerFields, effect: z.literal("allow") });
 export const ApprovalRuleSchema = z.strictObject({
   ...ruleBase,
   ...flowFields,
   ...accountabilityFields,
+  ...brokerFields,
   effect: z.literal("require_approval"),
   approval: ApprovalConfigSchema,
 });
@@ -260,10 +317,28 @@ export type RuleEffect = Rule["effect"];
 // Servers & credentials
 // ---------------------------------------------------------------------------
 
+/**
+ * Where a secret comes from:
+ * - env: a host environment variable;
+ * - file: a file (e.g. a mounted secret);
+ * - vault: a named secret in the encrypted GateZero vault (`gatezero vault set`);
+ * - broker: an `ephemeral_secret` provider of the credential broker.
+ */
 export const CredentialSourceSchema = z.discriminatedUnion("from", [
   z.strictObject({ from: z.literal("env"), key: EnvVarNameSchema }),
   z.strictObject({ from: z.literal("file"), path: z.string().min(1).max(1024) }),
+  z.strictObject({ from: z.literal("vault"), name: VaultSecretNameSchema }),
+  z.strictObject({ from: z.literal("broker"), provider: BrokerProviderIdSchema }),
 ]);
+
+/** A secret reference for broker configuration (no broker indirection: no cycles). */
+export const BrokerSecretRefSchema = z.discriminatedUnion("from", [
+  z.strictObject({ from: z.literal("env"), key: EnvVarNameSchema }),
+  z.strictObject({ from: z.literal("file"), path: z.string().min(1).max(1024) }),
+  z.strictObject({ from: z.literal("vault"), name: VaultSecretNameSchema }),
+]);
+
+export type BrokerSecretRef = z.infer<typeof BrokerSecretRefSchema>;
 
 const RequireDelegationSchema = z.boolean().default(false);
 
@@ -310,7 +385,7 @@ export const StdioServerSchema = z.strictObject({
   command: z.string().min(1).max(1024),
   args: z.array(z.string().max(4096)).max(256).default([]),
   /** Map of downstream env var name -> where GateZero reads the secret from. */
-  credentials: z.record(EnvVarNameSchema, CredentialSourceSchema).default({}),
+  credentials: z.record(DownstreamEnvNameSchema, CredentialSourceSchema).default({}),
   /**
    * Every call to this server must carry a valid delegation chain
    * (`_meta.gatezero.delegation`) rooted in a trusted key. Default false.
@@ -536,6 +611,97 @@ export type Budget = z.infer<typeof BudgetSchema>;
 export type CostExtractor = z.infer<typeof CostExtractorSchema>;
 
 // ---------------------------------------------------------------------------
+// Credential broker (zero standing secrets)
+// ---------------------------------------------------------------------------
+
+export const TOKEN_EXCHANGE_GRANT = "urn:ietf:params:oauth:grant-type:token-exchange";
+export const ACCESS_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:access_token";
+
+/** Absolute http(s) URL without credentials or fragment (transport rules are checked per provider). */
+const BrokerUrlSchema = z
+  .string()
+  .min(1)
+  .max(2048)
+  .superRefine((value, ctx) => {
+    let url: URL;
+    try {
+      url = new URL(value);
+    } catch {
+      ctx.addIssue({ code: "custom", message: "Must be an absolute URL" });
+      return;
+    }
+    if (url.protocol !== "https:" && url.protocol !== "http:") ctx.addIssue({ code: "custom", message: "Must use https://" });
+    if (url.username !== "" || url.password !== "") ctx.addIssue({ code: "custom", message: "Credentials in the URL are not allowed" });
+    if (url.hash !== "") ctx.addIssue({ code: "custom", message: "URL fragments are not allowed" });
+  });
+
+export const OAuth2ProviderSchema = z
+  .strictObject({
+    type: z.literal("oauth2"),
+    token_url: BrokerUrlSchema,
+    /** Optional RFC 7009 revocation endpoint (tokens are revoked there on session taint). */
+    revocation_url: BrokerUrlSchema.optional(),
+    client_id: z.string().min(1).max(256).regex(/^[ -~]+$/, "Printable ASCII only"),
+    /** Confidential clients: resolved from the host (env / file / vault), never inline. */
+    client_secret_ref: BrokerSecretRefSchema.optional(),
+    grant_type: z.enum(["client_credentials", "token_exchange"]),
+    /** RFC 8693: the token GateZero exchanges (required for token_exchange). */
+    subject_token_ref: BrokerSecretRefSchema.optional(),
+    subject_token_type: z.string().min(1).max(256).default(ACCESS_TOKEN_TYPE),
+    audience: z.string().min(1).max(512).optional(),
+    resource: BrokerUrlSchema.optional(),
+    /** Hard allowlist: the maximum scopes any rule may request. */
+    allowed_scopes: z.array(OAuthScopeSchema).min(1).max(256),
+    /** Hard cap on how long a token is used (and cached), whatever the server says. */
+    max_ttl_seconds: z.number().int().min(1).max(3600).default(300),
+    /** Interactive / delegated flows use S256 PKCE (src/broker/pkce.ts). */
+    pkce: z.boolean().optional(),
+    /** Permit plain http:// to 127.0.0.1 / localhost / [::1] (local tests only). */
+    allow_insecure_localhost: z.boolean().default(false),
+  })
+  .superRefine((p, ctx) => {
+    for (const key of ["token_url", "revocation_url"] as const) {
+      const value = p[key];
+      if (value === undefined) continue;
+      const url = new URL(value);
+      if (url.protocol === "http:") {
+        const loopback = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname.toLowerCase());
+        if (!loopback || !p.allow_insecure_localhost) {
+          ctx.addIssue({ code: "custom", path: [key], message: "Must use https:// (http:// only to a loopback host with allow_insecure_localhost: true)" });
+        }
+      }
+    }
+    if (p.grant_type === "token_exchange" && p.subject_token_ref === undefined) {
+      ctx.addIssue({ code: "custom", path: ["subject_token_ref"], message: "token_exchange needs subject_token_ref" });
+    }
+    if (new Set(p.allowed_scopes).size !== p.allowed_scopes.length) ctx.addIssue({ code: "custom", path: ["allowed_scopes"], message: "Duplicate scope" });
+  });
+
+/**
+ * Zero Standing Env: a named secret held only by GateZero's host process,
+ * from the encrypted vault or a host-only `GATEZERO_SECRET_<NAME>` variable
+ * (never passed to any downstream process).
+ */
+export const EphemeralSecretProviderSchema = z.strictObject({
+  type: z.literal("ephemeral_secret"),
+  source: z.discriminatedUnion("from", [
+    z.strictObject({ from: z.literal("vault"), name: VaultSecretNameSchema }),
+    z.strictObject({ from: z.literal("host_env"), name: z.string().min(1).max(100).regex(/^[A-Z0-9_]+$/, "Uppercase letters, digits and '_' (read from GATEZERO_SECRET_<NAME>)") }),
+  ]),
+});
+
+export const BrokerProviderSchema = z.discriminatedUnion("type", [OAuth2ProviderSchema, EphemeralSecretProviderSchema]);
+
+export const BrokerSchema = z.strictObject({
+  providers: z.record(BrokerProviderIdSchema, BrokerProviderSchema).refine((p) => Object.keys(p).length <= 64, "At most 64 providers"),
+});
+
+export type OAuth2Provider = z.infer<typeof OAuth2ProviderSchema>;
+export type EphemeralSecretProvider = z.infer<typeof EphemeralSecretProviderSchema>;
+export type BrokerProvider = z.infer<typeof BrokerProviderSchema>;
+export type BrokerConfig = z.infer<typeof BrokerSchema>;
+
+// ---------------------------------------------------------------------------
 // Policy document
 // ---------------------------------------------------------------------------
 
@@ -561,6 +727,8 @@ export const PolicySchema = z
     on_tainted: OnTaintedSchema.optional(),
     /** Tool schema pinning & tool-poisoning detection (rug-pull protection). */
     schema_pinning: SchemaPinningSchema.optional(),
+    /** Credential broker: OAuth 2.1 scoped tokens and ephemeral secrets (zero standing secrets). */
+    broker: BrokerSchema.optional(),
   })
   .superRefine((policy, ctx) => {
     const seen = new Set<string>();
@@ -595,6 +763,7 @@ export const PolicySchema = z
           });
         }
       }
+      if (rule.effect !== "deny" && rule.broker_auth !== undefined) checkBrokerBinding(policy, rule.broker_auth, rule.server, ["rules", index, "broker_auth"], ctx);
       if (seen.has(rule.id)) {
         ctx.addIssue({ code: "custom", message: `Duplicate rule id "${rule.id}"`, path: ["rules", index, "id"] });
       }
@@ -607,6 +776,59 @@ export const PolicySchema = z
         });
       }
     });
+    for (const [serverId, server] of Object.entries(policy.servers)) {
+      if (server.transport !== "stdio") continue;
+      for (const [name, source] of Object.entries(server.credentials)) {
+        if (source.from !== "broker") continue;
+        const provider = brokerProvider(policy, source.provider);
+        if (provider === undefined) {
+          ctx.addIssue({ code: "custom", path: ["servers", serverId, "credentials", name], message: `Unknown broker provider "${source.provider}"` });
+        } else if (provider.type !== "ephemeral_secret") {
+          ctx.addIssue({
+            code: "custom",
+            path: ["servers", serverId, "credentials", name],
+            message: "Only ephemeral_secret providers can be injected into a process environment; inject OAuth tokens per call (broker_auth inject_as header | arg)",
+          });
+        }
+      }
+    }
   });
+
+function brokerProvider(policy: { readonly broker?: BrokerConfig | undefined }, id: string): BrokerProvider | undefined {
+  const providers = policy.broker?.providers;
+  return providers !== undefined && Object.hasOwn(providers, id) ? providers[id] : undefined;
+}
+
+/** Validate a rule's broker binding against its provider and server (fail-closed at load time). */
+function checkBrokerBinding(
+  policy: { readonly broker?: BrokerConfig | undefined; readonly servers: Record<string, ServerConfig> },
+  binding: BrokerAuth,
+  serverId: string,
+  path: (string | number)[],
+  ctx: z.RefinementCtx,
+): void {
+  const provider = brokerProvider(policy, binding.provider);
+  if (provider === undefined) {
+    ctx.addIssue({ code: "custom", path: [...path, "provider"], message: `Unknown broker provider "${binding.provider}"` });
+    return;
+  }
+  if (provider.type === "oauth2") {
+    const allowed = new Set(provider.allowed_scopes);
+    const excess = binding.scopes.filter((s) => !allowed.has(s));
+    if (excess.length > 0) {
+      ctx.addIssue({ code: "custom", path: [...path, "scopes"], message: `BROKER_SCOPE_DENIED: scopes ${excess.join(", ")} exceed provider "${binding.provider}" allowed_scopes` });
+    }
+    if (binding.scopes.length === 0) ctx.addIssue({ code: "custom", path: [...path, "scopes"], message: "An oauth2 binding must request at least one scope" });
+  } else if (binding.scopes.length > 0) {
+    ctx.addIssue({ code: "custom", path: [...path, "scopes"], message: "ephemeral_secret providers have no scopes" });
+  }
+  const server = Object.hasOwn(policy.servers, serverId) ? policy.servers[serverId] : undefined;
+  if (binding.inject_as === "header" && server !== undefined && server.transport !== "http") {
+    ctx.addIssue({ code: "custom", path: [...path, "inject_as"], message: "inject_as: header needs a transport: http server (use arg for stdio servers)" });
+  }
+  if (binding.inject_as === "header" && binding.name !== undefined && RESERVED_HEADER_NAMES.has(binding.name.toLowerCase())) {
+    ctx.addIssue({ code: "custom", path: [...path, "name"], message: "This header is controlled by the MCP transport and cannot be set" });
+  }
+}
 
 export type Policy = z.infer<typeof PolicySchema>;

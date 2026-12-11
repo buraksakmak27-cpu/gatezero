@@ -29,7 +29,8 @@ export interface MockHttpMcpServer {
 
 const str = { type: "string" } as const;
 
-export async function startMockHttpMcpServer(expectedToken: string): Promise<MockHttpMcpServer> {
+/** `expectedToken: null` disables the Authorization check (broker tests inject per call). */
+export async function startMockHttpMcpServer(expectedToken: string | null): Promise<MockHttpMcpServer> {
   const calls: MockHttpCall[] = [];
   const authorizations: (string | undefined)[] = [];
 
@@ -65,7 +66,7 @@ export async function startMockHttpMcpServer(expectedToken: string): Promise<Moc
 
   const http = createServer((req, res) => {
     authorizations.push(req.headers.authorization);
-    if (req.headers.authorization !== `Bearer ${expectedToken}`) {
+    if (expectedToken !== null && req.headers.authorization !== `Bearer ${expectedToken}`) {
       res.writeHead(401, { "Content-Type": "application/json" }).end(JSON.stringify({ error: "unauthorized" }));
       return;
     }

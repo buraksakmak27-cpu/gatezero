@@ -43,6 +43,7 @@
  *   gatezero scan [path] [--config <file>]... [--json] [--strict] [--probe]
  *                [--fix [--out-dir <dir>] [--force]]
  *   gatezero pin (--policy <path> --server <id> [--update] | --server <id> [--credential-env <ENV>]... -- <command> [args...])
+ *   gatezero vault (set <name> [--from-env <VAR>] | list | remove <name>) [--vault <path>] [--passphrase-env <ENV>]
  *   gatezero approve list --url <url> [--token-env <ENV>]
  *   gatezero approve decide <id> (--allow | --deny) --approver <name> --url <url>
  *                [--token-env <ENV>] [--comment <text>]
@@ -102,6 +103,16 @@ import {
   writeFix,
 } from "./scan/index.js";
 import { homedir } from "node:os";
+import {
+  CredentialBroker,
+  policyNeedsVault,
+  Vault,
+  VAULT_PASSPHRASE_ENV,
+  VaultError,
+  VaultSecretNameSchema,
+  vaultPassphraseFrom,
+  vaultPathFrom,
+} from "./broker/index.js";
 import { VERSION } from "./version.js";
 import { isLoopbackHost, startHttpGateway, type HttpGateway } from "./proxy/http-gateway.js";
 import { verifyActionReceipt } from "./receipts/receipt.js";
@@ -116,9 +127,24 @@ export interface CliIO {
   readonly stdout: { write(text: string): unknown };
   readonly stderr: { write(text: string): unknown };
   readonly env: Readonly<Record<string, string | undefined>>;
+  /** Reads all of stdin (used by `vault set`). Default: process.stdin (refused when it is a terminal). */
+  readonly readStdin?: () => Promise<string>;
 }
 
-const defaultIO = (): CliIO => ({ stdout: process.stdout, stderr: process.stderr, env: process.env });
+async function readProcessStdin(): Promise<string> {
+  if (process.stdin.isTTY === true) throw new UsageError("pipe the secret on stdin (e.g. `printf %s \"$KEY\" | gatezero vault set name`) or use --from-env <VAR>");
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of process.stdin) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+    size += buf.length;
+    if (size > 64 * 1024) throw new Error("secret on stdin is larger than 64 KiB");
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+const defaultIO = (): CliIO => ({ stdout: process.stdout, stderr: process.stderr, env: process.env, readStdin: readProcessStdin });
 
 const USAGE = `GateZero Core ${VERSION} - deterministic MCP authorization gateway
 
@@ -171,6 +197,11 @@ Usage:
   gatezero pin --policy <path> --server <id> [--update]
   gatezero pin --server <id> [--credential-env <ENV>]... -- <command> [args...]
                Print (or write) exact sha256 tool schema pins for a downstream server
+  gatezero vault set <name> [--from-env <VAR>] [--vault <path>] [--passphrase-env <ENV>]
+  gatezero vault list | remove <name> [--vault <path>] [--passphrase-env <ENV>]
+               Encrypted local secret vault (AES-256-GCM + scrypt, default ~/.gatezero/vault.enc).
+               The value is read from stdin (or --from-env) and never printed. Passphrase from
+               ${VAULT_PASSPHRASE_ENV}; reference secrets as { from: vault, name: <name> }.
 
 The approval token is read from --token-env / --approval-token-env
 (default ${DEFAULT_TOKEN_ENV}).
@@ -333,10 +364,28 @@ async function startGatewayStack(values: GatewayFlagValues, io: CliIO, log: (mes
     return fail(`server "${serverId}" has require_delegation: true but no --delegation-root-key was given`);
   }
 
-  // 2. Credentials (resolved before anything starts; never logged)
+  // 2a. Encrypted vault (only if the policy references it) + credential broker
+  let vault: Vault | undefined;
+  if (policyNeedsVault(policy)) {
+    try {
+      vault = await Vault.open(vaultPathFrom(io.env), vaultPassphraseFrom(io.env));
+    } catch (err: unknown) {
+      return fail(`vault: ${err instanceof VaultError ? err.message : "cannot open the vault"}`);
+    }
+  }
+  let broker: CredentialBroker | undefined;
+  if (policy.broker !== undefined) {
+    try {
+      broker = await CredentialBroker.fromPolicy(policy, { baseDir, env: io.env, vault });
+    } catch (err: unknown) {
+      return fail(`credential broker: ${errorMessage(err)}`);
+    }
+  }
+
+  // 2b. Credentials (resolved before anything starts; never logged)
   let secrets;
   try {
-    secrets = await resolveServerCredentials(policy, serverId, { baseDir, env: io.env });
+    secrets = await resolveServerCredentials(policy, serverId, { baseDir, env: io.env, vault, broker });
   } catch (err: unknown) {
     return fail(err instanceof SecretResolutionError ? err.message : `cannot resolve credentials: ${errorMessage(err)}`);
   }
@@ -470,11 +519,16 @@ async function startGatewayStack(values: GatewayFlagValues, io: CliIO, log: (mes
     log,
     breaker,
     ...(ledger !== undefined ? { ledger } : {}),
+    ...(broker !== undefined ? { broker } : {}),
     delegation: { trustedRootKeys: rootKeys },
   });
 
   log(`GateZero ${VERSION} | policy ${policy.name} (sha256 ${loaded.policyHash.slice(0, 16)}...) | server ${serverId}`);
   log(`audit log: ${audit.path} (resuming at seq ${audit.seq})`);
+  if (policy.broker !== undefined) {
+    const providers = Object.entries(policy.broker.providers).map(([id, p]) => `${id} (${p.type === "oauth2" ? p.grant_type : "ephemeral"})`);
+    log(`credential broker: ${providers.join(", ")} | tokens are minted per call, never shown to the agent`);
+  }
   const pinning = gateway.schemaPinning;
   if (pinning !== undefined) {
     log(`tool schema pinning: ${pinning.mode} | ${pinning.pins.size} pinned tool(s) | poisoning detection ${pinning.detectPoisoning ? "on" : "off"}`);
@@ -1623,6 +1677,80 @@ async function pinCommand(args: readonly string[], io: CliIO): Promise<number> {
 }
 
 // ---------------------------------------------------------------------------
+// vault
+// ---------------------------------------------------------------------------
+
+async function vaultCommand(args: readonly string[], io: CliIO): Promise<number> {
+  const [action, ...rest] = args;
+  const { values, positionals } = parse(
+    rest,
+    { vault: { type: "string" }, "passphrase-env": { type: "string" }, "from-env": { type: "string" } },
+    true,
+  );
+  const path = resolve(values.vault ?? vaultPathFrom(io.env));
+  const passphraseEnv = values["passphrase-env"] ?? VAULT_PASSPHRASE_ENV;
+  const log = (message: string): void => void io.stderr.write(`[gatezero vault] ${message}\n`);
+  const nameArg = (): string => {
+    const [name, ...extra] = positionals;
+    if (name === undefined || extra.length > 0) throw new UsageError(`vault ${action ?? ""} needs exactly one secret name`);
+    if (!VaultSecretNameSchema.safeParse(name).success) throw new UsageError(`invalid secret name: letters, digits, '_', '.', '-' (max 128)`);
+    return name;
+  };
+  try {
+    const passphrase = vaultPassphraseFrom(io.env, passphraseEnv);
+    switch (action) {
+      case "set": {
+        const name = nameArg();
+        let value: string;
+        if (values["from-env"] !== undefined) {
+          const from = values["from-env"];
+          const v = Object.hasOwn(io.env, from) ? io.env[from] : undefined;
+          if (v === undefined || v.length === 0) throw new UsageError(`environment variable ${from} is not set`);
+          value = v;
+        } else {
+          if (io.readStdin === undefined) throw new UsageError("no stdin available; use --from-env <VAR>");
+          value = await io.readStdin();
+        }
+        const vault = await Vault.openOrCreate(path, passphrase);
+        const existed = vault.has(name);
+        vault.set(name, value);
+        await vault.save();
+        io.stdout.write(`${existed ? "updated" : "stored"} secret "${name}" in ${path} (${vault.list().length} secret(s); value not shown)\n`);
+        io.stdout.write(`reference it in a policy as { from: vault, name: ${name} }\n`);
+        return 0;
+      }
+      case "list": {
+        if (positionals.length > 0) throw new UsageError("vault list takes no arguments");
+        const vault = await Vault.open(path, passphrase);
+        const entries = vault.list();
+        if (entries.length === 0) io.stdout.write(`vault ${path} is empty\n`);
+        for (const e of entries) io.stdout.write(`${e.name}\t${e.updatedAt}\n`);
+        return 0;
+      }
+      case "remove": {
+        const name = nameArg();
+        const vault = await Vault.open(path, passphrase);
+        if (!vault.remove(name)) {
+          log(`no secret named "${name}" in ${path}`);
+          return 1;
+        }
+        await vault.save();
+        io.stdout.write(`removed secret "${name}" from ${path}\n`);
+        return 0;
+      }
+      default:
+        throw new UsageError("vault needs a subcommand: set <name> | list | remove <name>");
+    }
+  } catch (err: unknown) {
+    if (err instanceof VaultError) {
+      log(err.message);
+      return 1;
+    }
+    throw err;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // approve
 // ---------------------------------------------------------------------------
 
@@ -1770,6 +1898,8 @@ export async function main(argv: readonly string[], io: CliIO = defaultIO()): Pr
         return await scanCommand(args, io);
       case "pin":
         return await pinCommand(args, io);
+      case "vault":
+        return await vaultCommand(args, io);
       case "--version":
       case "version":
         io.stdout.write(`${VERSION}\n`);

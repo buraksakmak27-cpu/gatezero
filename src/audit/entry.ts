@@ -25,6 +25,12 @@ export const AUDIT_EVENT_TYPES = [
    * or poisoning detection (TOOL_POISONING_DETECTED), or a call to such a tool was blocked.
    */
   "tool_integrity",
+  /** v0.3: the credential broker issued a credential for a call (fingerprint only, never the token). */
+  "broker_token_issued",
+  /** v0.3: a credential request was refused (scope escalation or other broker failure); the call was denied. */
+  "broker_scope_denied",
+  /** v0.3: cached tokens of a session were revoked because it became tainted, or a tainted session was refused credentials. */
+  "broker_taint_revoked",
 ] as const;
 
 export type AuditEventType = (typeof AUDIT_EVENT_TYPES)[number];
@@ -76,6 +82,20 @@ export const AuditEventSchema = z.strictObject({
   accountability: AccountabilitySchema.optional(),
   /** The sealed compensation plan (hash only; its argument values are in `arguments`). */
   compensationPlan: CompensationPlanSummarySchema.optional(),
+  /** Credential broker details (v0.3): SHA-256 fingerprint only, never the credential itself. */
+  broker: z
+    .strictObject({
+      provider: z.string().min(1).max(64),
+      kind: z.enum(["oauth2", "ephemeral_secret"]),
+      tokenHash: HashSchema.optional(),
+      scopes: z.array(z.string().max(256)).max(64),
+      ttlSeconds: z.number().int().min(0).max(86_400).optional(),
+      cached: z.boolean().optional(),
+      singleUse: z.boolean().optional(),
+      injectAs: z.enum(["header", "arg"]).optional(),
+      code: z.string().max(64).optional(),
+    })
+    .optional(),
 });
 
 export const AuditEntrySchema = z.strictObject({

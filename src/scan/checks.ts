@@ -247,7 +247,7 @@ export function checkPlaintextSecrets(config: DiscoveredConfig): Finding[] {
         file: config.path,
         servers: [label(server)],
         message,
-        fix: "Rotate it, then let GateZero inject it from the environment or a file ({ from: env | file }); the agent never sees it.",
+        fix: "Rotate it, move it into the encrypted vault (`gatezero vault set <name>`, then { from: vault, name }) or replace it with a scoped OAuth 2.1 token minted per call by the GateZero broker (broker_auth); the agent never sees it.",
       });
     }
   }

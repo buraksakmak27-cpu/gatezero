@@ -45,6 +45,16 @@
  * denied. A call to a tool whose definition was never inspected triggers a
  * fresh tools/list first; if that fails, the call is denied.
  *
+ * Credential broker (v0.3): if the rule that authorized a call has
+ * `broker_auth`, the credential (a scoped OAuth 2.1 token or an ephemeral
+ * secret) is obtained only now, after authorization, and injected into this
+ * one downstream call (HTTP header or tool argument). The agent never sees
+ * it: it is registered with the dynamic scrubber first, the audit entry
+ * (`broker_token_issued`) carries only its SHA-256 fingerprint, and the
+ * audited / receipted arguments are the agent's, without the credential.
+ * Any broker failure denies the call. When a session becomes tainted, the
+ * cached tokens it used are revoked (`broker_taint_revoked`).
+ *
  * Fail-closed: any audit write failure or unexpected error returns an
  * isError result and the call is never forwarded.
  */
@@ -76,7 +86,8 @@ import type { LoadedPolicy } from "../policy/loader.js";
 import { detectToolPoisoning, summarizePoisoning } from "../policy/poisoning.js";
 import { effectivePinning, toolSchemaDigest, type EffectivePinning } from "../policy/toolpin.js";
 import type { DownstreamTools } from "./downstream.js";
-import { createResponseScrubber, type Scrubber } from "./scrub.js";
+import { createResponseScrubber, DynamicSecrets, type Scrubber } from "./scrub.js";
+import { brokerBindingForRule, BrokerError, type CredentialBroker } from "../broker/index.js";
 import { VERSION } from "../version.js";
 
 /** The subset of AuditLogger the gateway needs (eases testing). */
@@ -93,7 +104,7 @@ interface AuditLink {
   readonly entryHash: string;
 }
 
-type AuditExtra = Partial<Pick<AuditEvent, "declassifiedBy" | "reversibility" | "accountability" | "compensationPlan">>;
+type AuditExtra = Partial<Pick<AuditEvent, "declassifiedBy" | "reversibility" | "accountability" | "compensationPlan" | "broker" | "effect">>;
 type AuditFn = (eventType: AuditEvent["eventType"], reason: string, extra?: AuditExtra) => Promise<AuditLink | undefined>;
 
 /** Accountability of one executed call (from its authorizing rule) plus its sealed plan, if any. */
@@ -162,6 +173,11 @@ export interface GatewayOptions {
    * without one). Pass one to share it with the approval server's /budget API.
    */
   readonly ledger?: BudgetLedger;
+  /**
+   * Credential broker for rules with `broker_auth`. Without one, any call
+   * authorized by such a rule is denied (fail-closed).
+   */
+  readonly broker?: CredentialBroker;
 }
 
 export interface DelegationOptions {
@@ -264,6 +280,8 @@ export class Gateway {
   /** Integrity problems already audited from listings (code|tool|digest), to avoid duplicates. */
   readonly #reportedIntegrity = new Set<string>();
   #refreshing: Promise<void> | undefined;
+  /** Runtime secrets (broker tokens): scrubbed from responses and audit entries. */
+  readonly #dynamic: DynamicSecrets;
 
   constructor(options: GatewayOptions) {
     this.#o = options;
@@ -274,7 +292,8 @@ export class Gateway {
     this.#ledger = options.ledger ?? (budget !== undefined ? new BudgetLedger(budget) : undefined);
     this.#pinning = effectivePinning(options.loaded.policy, options.serverId);
     this.#redact = createRedactor(options.redaction);
-    this.#scrub = createResponseScrubber(options.secrets, options.redaction.detectors);
+    this.#dynamic = options.broker?.dynamicSecrets ?? new DynamicSecrets();
+    this.#scrub = createResponseScrubber(options.secrets, options.redaction.detectors, this.#dynamic);
     this.#now = options.now ?? (() => new Date());
     this.#log = options.log ?? ((message) => process.stderr.write(`[gatezero] ${message}\n`));
   }
@@ -680,12 +699,16 @@ export class Gateway {
 
   /** Call downstream, scrub the outcome, audit it, attach a signed receipt (if configured), then return it. */
   async #forward(tool: string, args: Record<string, unknown>, audit: AuditFn, ctx: CallContext, receiptCtx: ReceiptContext): Promise<CallToolResult> {
+    // Credential broker: obtain + inject the call's credential (or deny). `args` stays the agent's own.
+    const injection = await this.#brokerInjection(args, audit, ctx, receiptCtx);
+    if (!injection.ok) return injection.denied;
     let result: CallToolResult;
     let auditReason: string;
     try {
-      const raw = await this.#o.downstream.callTool(tool, args, {
+      const raw = await this.#o.downstream.callTool(tool, injection.args ?? args, {
         signal: ctx.signal,
         timeoutMs: this.#o.downstreamTimeoutMs ?? 60_000,
+        ...(injection.headers !== undefined ? { headers: injection.headers } : {}),
       });
       // A downstream server must never be able to supply (forge) GateZero metadata.
       result = withoutGatezeroMeta(this.#scrub(raw) as CallToolResult);
@@ -707,6 +730,13 @@ export class Gateway {
         timestamp: this.#now().toISOString(),
       });
       auditReason += `; session integrity -> untrusted (untrusted source${flow.taintLabels.length > 0 ? `: ${flow.taintLabels.join(", ")}` : ""})`;
+      // Tokens this session used can never be reused now.
+      for (const revoked of this.#o.broker?.revokeSession(receiptCtx.session) ?? []) {
+        const kind = this.#o.loaded.policy.broker?.providers[revoked.provider]?.type ?? "oauth2";
+        await audit("broker_taint_revoked", `Session tainted by ${tool.slice(0, MAX_FIELD)}: cached ${revoked.provider} token revoked (never reused)`, {
+          broker: { provider: revoked.provider, kind, tokenHash: revoked.tokenHash, scopes: [...revoked.scopes] },
+        });
+      }
     }
     // The downstream call was attempted: the money may have moved, so the spend counts.
     if (receiptCtx.reservationId !== undefined) this.#ledger?.commit(receiptCtx.reservationId);
@@ -723,6 +753,73 @@ export class Gateway {
         : {}),
     });
     return this.#attachReceipt(result, tool, args, link, receiptCtx, acct);
+  }
+
+  /**
+   * Credential broker step for an authorized call. Returns the (copied)
+   * arguments / headers carrying the credential, nothing for unbrokered
+   * rules, or a denial (already audited). The credential is registered with
+   * the dynamic scrubber by the broker before it is returned.
+   */
+  async #brokerInjection(
+    args: Record<string, unknown>,
+    audit: AuditFn,
+    ctx: CallContext,
+    receiptCtx: ReceiptContext,
+  ): Promise<{ ok: true; args?: Record<string, unknown>; headers?: Record<string, string> } | { ok: false; denied: CallToolResult }> {
+    const binding = brokerBindingForRule(this.#o.loaded.policy, receiptCtx.decision.matchedRuleId);
+    if (binding === undefined) return { ok: true };
+    const { requestId, session } = receiptCtx;
+    const providerType = this.#o.loaded.policy.broker?.providers[binding.provider]?.type ?? "oauth2";
+    const broker = this.#o.broker;
+    const deny = async (code: string, reason: string): Promise<{ ok: false; denied: CallToolResult }> => {
+      const eventType = code === "BROKER_TAINTED_SESSION" ? "broker_taint_revoked" : "broker_scope_denied";
+      await audit(eventType, `${code}: ${reason}`.slice(0, 2000), {
+        effect: "deny",
+        broker: { provider: binding.provider, kind: providerType, scopes: [...binding.scopes], injectAs: binding.inject_as, code },
+      });
+      return { ok: false, denied: deniedResult(`GateZero denied this tool call (${code}): ${reason}. requestId: ${requestId}`) };
+    };
+    if (broker === undefined) return deny("BROKER_NOT_CONFIGURED", "this rule needs the credential broker, which is not configured (fail-closed)");
+
+    let grant;
+    try {
+      grant = await broker.acquire(binding, {
+        session,
+        subject: ctx.userId,
+        declassified: receiptCtx.declassifiedBy !== undefined,
+        signal: ctx.signal,
+      });
+    } catch (err: unknown) {
+      if (err instanceof BrokerError) return deny(err.code, this.#scrub.text(err.message.replace(/^[A-Z_]+: /, "")).slice(0, 500));
+      return deny("BROKER_TOKEN_UNAVAILABLE", "credential broker error (fail-closed)");
+    }
+    await audit(
+      "broker_token_issued",
+      grant.minted
+        ? `Credential issued by ${grant.provider} for this call (${grant.singleUse ? "single use" : `cached ${grant.ttlSeconds ?? 0}s`})`
+        : `Credential from ${grant.provider} ${grant.kind === "oauth2" ? "reused from cache" : "(ephemeral secret)"} for this call`,
+      {
+        broker: {
+          provider: grant.provider,
+          kind: grant.kind,
+          tokenHash: grant.tokenHash,
+          scopes: [...grant.scopes],
+          ...(grant.ttlSeconds !== undefined ? { ttlSeconds: grant.ttlSeconds } : {}),
+          cached: !grant.minted,
+          singleUse: grant.singleUse,
+          injectAs: binding.inject_as,
+        },
+      },
+    );
+    const value = `${binding.prefix ?? (binding.inject_as === "header" ? "Bearer " : "")}${grant.credential}`;
+    if (binding.inject_as === "header") {
+      if (this.#o.loaded.policy.servers[this.#o.serverId]?.transport !== "http") {
+        return deny("BROKER_NOT_CONFIGURED", "header injection needs an HTTP downstream (fail-closed)");
+      }
+      return { ok: true, headers: { [binding.name ?? "Authorization"]: value } };
+    }
+    return { ok: true, args: { ...args, [binding.name ?? "access_token"]: value } };
   }
 
   /**
@@ -947,7 +1044,8 @@ export class Gateway {
   async #audit(event: AuditEvent): Promise<AuditLink | undefined> {
     let written: unknown;
     try {
-      written = await this.#o.audit.log(event);
+      // Broker tokens never reach the audit log, wherever they might appear.
+      written = await this.#o.audit.log(this.#dynamic.deep(event));
     } catch (err: unknown) {
       throw new AuditUnavailable(errorMessage(err));
     }

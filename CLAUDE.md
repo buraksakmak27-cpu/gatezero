@@ -1,6 +1,6 @@
 # GateZero Core — Engineering & Security Invariants
 
-GateZero Core (v0.2) is an open-source, deterministic MCP (Model Context Protocol)
+GateZero Core (v0.3) is an open-source, deterministic MCP (Model Context Protocol)
 authorization gateway ("AI Agent Action Control"). It sits between an AI agent and
 downstream MCP servers and decides, for every tool call, whether it is allowed,
 denied, or held for human approval.
@@ -66,11 +66,12 @@ rejected, even if it makes a feature easier to build.
   - `src/policy/`   — deterministic policy loader & evaluator
   - `src/audit/`    — hash-chained logger & redactor
   - `src/approval/` — human-in-the-loop & argument hash binding (approval API, web console, Slack)
-  - `src/proxy/`    — MCP gateway: one `Gateway` enforcement pipeline, stdio (`run`) and Streamable HTTP (`serve`) front ends, stdio/HTTP downstream clients
+  - `src/proxy/`    — MCP gateway: one `Gateway` enforcement pipeline, stdio (`run`) and Streamable HTTP (`serve`) front ends, stdio/HTTP downstream clients, local stdio process isolation (strict env, confined cwd, output caps, deadlines + process-tree kill, bwrap / sandbox-exec)
   - `src/config/`   — schemas & secret handling
   - `src/utils/`    — shared primitives (canonical JSON + SHA-256 used by audit and approval hashing)
   - `src/delegation/` — Ed25519 delegation chains: token issuance, scope attenuation, chain verifier
   - `src/limits/`   — blast-radius circuit breaker, rate limits & global kill-switch
+  - `src/scan/`    — `gatezero scan`: offline local MCP config scanner (secrets, taint combos, unpinned packages), `--fix` wrapper policies, opt-in `--probe`; tool schema pins & poisoning detection live in `src/policy/`
   - `src/learn/`    — `gatezero learn` policy generator (records tool names only, never argument values)
   - `src/verify/`   — counterparty trust network (`gatezero-core/verify`): Proof-of-Possession request envelope, `.well-known` key registry with revocation + SSRF-guarded discovery, replay-safe request verifier
   - `src/budget/`   — spend mandates & hard budget envelopes: exact integer minor-unit cost extraction (fail-closed), synchronous two-phase reserve/commit/release ledger
@@ -78,6 +79,7 @@ rejected, even if it makes a feature easier to build.
   - `src/accountability/` — accountability & reversibility: sealed compensation plans (`$args`/`$result` mapping), exactly-once compensating rollback + reversal ledger, signed ReversalReceipts & RemediationClaims, offline verifiers
   - `src/ifc/`      — deterministic information flow control: per-session taint state machine (`trusted → untrusted`, one-way) & taint provenance schemas
   - `src/broker/`   — zero standing secrets: OAuth 2.1 scoped token broker (client credentials, RFC 8693), AES-256-GCM vault, PKCE helpers
+  - `src/a2a/`      — Agent-to-Agent protocol gateway: Agent Card pinning & poisoning check, pure peer/skill/taint authorizer, signed `X-GateZero-Taint` propagation, `node:http` JSON-RPC proxy (spend, approval, audit, scrubbing, receipts)
   - `src/compliance/` — AIUC-1 / DORA / SOC 2 evidence pack: deterministic control evaluator over policy + verified audit/receipts, Ed25519-signed bundle & offline verifier, Markdown report (counts and hashes only, never arguments or secrets)
 - Unit tests with **Vitest** for every module; security-relevant behavior (fail-closed
   paths, hash-chain verification, approval mismatch/expiry, redaction) must have

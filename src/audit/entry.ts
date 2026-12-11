@@ -31,6 +31,16 @@ export const AUDIT_EVENT_TYPES = [
   "broker_scope_denied",
   /** v0.3: cached tokens of a session were revoked because it became tainted, or a tainted session was refused credentials. */
   "broker_taint_revoked",
+  /** v0.3: a stdio server was started with process isolation (env allowlist, cwd, caps, OS sandbox). */
+  "process_isolation_applied",
+  /** v0.3: os_sandbox auto found no usable OS sandbox; cross-platform isolation only. */
+  "isolation_degraded",
+  /** v0.3: isolation refused to start a server or killed it (cwd escape, sandbox unavailable, output cap, timeout). */
+  "isolation_violation",
+  /** v0.3: an Agent-to-Agent task (allowed, denied or failed). */
+  "a2a_task",
+  /** v0.3: an A2A peer's Agent Card failed verification (unverified, drifted from its pin, or poisoned). */
+  "a2a_integrity",
 ] as const;
 
 export type AuditEventType = (typeof AUDIT_EVENT_TYPES)[number];
@@ -93,6 +103,29 @@ export const AuditEventSchema = z.strictObject({
       cached: z.boolean().optional(),
       singleUse: z.boolean().optional(),
       injectAs: z.enum(["header", "arg"]).optional(),
+      code: z.string().max(64).optional(),
+    })
+    .optional(),
+  /** Process isolation of a stdio server (v0.3). */
+  isolation: z
+    .strictObject({
+      envMode: z.enum(["strict", "minimal"]),
+      sandbox: z.enum(["none", "bwrap", "sandbox-exec"]),
+      osSandbox: z.enum(["off", "auto", "required"]),
+      cwdConfined: z.boolean(),
+      maxOutputBytes: z.number().int().min(0).optional(),
+      callTimeoutMs: z.number().int().min(0).optional(),
+      code: z.string().max(64).optional(),
+    })
+    .optional(),
+  /** Agent-to-Agent task details (v0.3): peer, method, skill and the verified Agent Card digest. */
+  a2a: z
+    .strictObject({
+      peer: z.string().min(1).max(64),
+      method: z.string().min(1).max(64),
+      skill: z.string().max(256).optional(),
+      cardDigest: z.string().max(80).optional(),
+      trust: z.enum(["trusted", "untrusted"]),
       code: z.string().max(64).optional(),
     })
     .optional(),

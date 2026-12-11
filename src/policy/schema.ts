@@ -380,6 +380,52 @@ export type SchemaPinning = z.infer<typeof SchemaPinningSchema>;
 export type SchemaPinningMode = SchemaPinning["mode"];
 
 /** Local stdio server, spawned by GateZero (the default transport). */
+// --- Local STDIO process isolation -------------------------------------------
+
+/** Host variable names that hold credentials: never passed through `pass_env` (use `credentials`). */
+const SECRET_LIKE_ENV_NAME = /(token|secret|passw(or)?d|passwd|api[-_]?key|apikey|access[-_]?key|private[-_]?key|credential|auth|cookie|session|dsn)/i;
+
+export const OS_SANDBOX_MODES = ["off", "auto", "required"] as const;
+
+/**
+ * Optional hardening of a local stdio server. Absent = v0.2 behaviour
+ * (minimal env allowlist, GateZero's cwd, no caps).
+ */
+export const IsolationSchema = z
+  .strictObject({
+    /** strict: OS-minimal baseline only; minimal: the v0.2 safe allowlist without the SDK's extra defaults. */
+    env_mode: z.enum(["strict", "minimal"]).optional(),
+    /** Extra NON-secret host variables to pass through (e.g. LANG, NODE_OPTIONS). */
+    pass_env: z
+      .array(
+        DownstreamEnvNameSchema.refine((n) => !SECRET_LIKE_ENV_NAME.test(n), "Looks like a secret: declare it under credentials (vault / broker / env reference)"),
+      )
+      .max(64)
+      .default([]),
+    /** Directory the server is confined to (canonicalized; symlink and `..` escapes are refused). */
+    allowed_cwd: z.string().min(1).max(1024).optional(),
+    /** Working directory, inside allowed_cwd (default: allowed_cwd itself). */
+    cwd: z.string().min(1).max(1024).optional(),
+    /** Hard cap on one stdout frame (JSON-RPC line) and on buffered stderr, in bytes. */
+    max_output_bytes: z.number().int().min(1024).max(256 * 1024 * 1024).optional(),
+    /** Per-call deadline; a runaway server's whole process tree is killed. */
+    call_timeout_ms: z.number().int().min(100).max(3_600_000).optional(),
+    /** OS sandbox: bubblewrap (Linux) / sandbox-exec (macOS). required = refuse to start without one. */
+    os_sandbox: z.enum(OS_SANDBOX_MODES).default("off"),
+    /** Network access inside the OS sandbox (default false: --unshare-net / deny network*). */
+    allow_network: z.boolean().default(false),
+  })
+  .superRefine((iso, ctx) => {
+    if (iso.cwd !== undefined && iso.allowed_cwd === undefined) {
+      ctx.addIssue({ code: "custom", path: ["cwd"], message: "cwd requires allowed_cwd (the directory it must stay inside)" });
+    }
+    if (iso.os_sandbox !== "off" && iso.allowed_cwd === undefined) {
+      ctx.addIssue({ code: "custom", path: ["os_sandbox"], message: "os_sandbox needs allowed_cwd (the only writable workspace)" });
+    }
+  });
+
+export type IsolationConfig = z.infer<typeof IsolationSchema>;
+
 export const StdioServerSchema = z.strictObject({
   transport: z.literal("stdio"),
   command: z.string().min(1).max(1024),
@@ -393,6 +439,8 @@ export const StdioServerSchema = z.strictObject({
   require_delegation: RequireDelegationSchema,
   /** Exact tool definition pins for this server (`gatezero pin`); enables schema pinning. */
   schema_pins: ToolPinsSchema.optional(),
+  /** Process isolation (env allowlist, cwd confinement, output cap, timeout, OS sandbox). */
+  isolation: IsolationSchema.optional(),
 });
 
 // --- Remote Streamable HTTP servers ----------------------------------------
@@ -702,6 +750,68 @@ export type BrokerProvider = z.infer<typeof BrokerProviderSchema>;
 export type BrokerConfig = z.infer<typeof BrokerSchema>;
 
 // ---------------------------------------------------------------------------
+// Agent-to-Agent (A2A) gateway
+// ---------------------------------------------------------------------------
+
+export const A2APeerIdSchema = z
+  .string()
+  .min(1)
+  .max(64)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9_.-]*$/, "Peer ids may contain only letters, digits, '_', '.' and '-'")
+  .refine(notForbiddenKey, FORBIDDEN_KEY_MESSAGE);
+
+/** A secret HTTP header for an A2A peer (static API keys): always a reference, never inline. */
+export const A2AHeaderSecretSchema = z.discriminatedUnion("from", [
+  z.strictObject({ from: z.literal("env"), key: EnvVarNameSchema, prefix: HeaderTextSchema.max(64).optional() }),
+  z.strictObject({ from: z.literal("file"), path: z.string().min(1).max(1024), prefix: HeaderTextSchema.max(64).optional() }),
+  z.strictObject({ from: z.literal("vault"), name: VaultSecretNameSchema, prefix: HeaderTextSchema.max(64).optional() }),
+]);
+
+const A2A_RESERVED_HEADERS: ReadonlySet<string> = new Set(["host", "content-length", "content-type", "transfer-encoding", "connection", "accept", "x-gatezero-taint", "x-gatezero-receipt"]);
+
+export const A2APeerSchema = z.strictObject({
+  /** The peer's A2A JSON-RPC endpoint (https, or http to a loopback host). Its Agent Card is at <origin>/.well-known/agent.json. */
+  url: DownstreamUrlSchema,
+  /** sha256 digest of the peer's canonical Agent Card (`gatezero a2a pin`). */
+  card_pin: ToolPinDigestSchema.optional(),
+  /** Skills (exact or glob) the local agent may invoke on this peer. Absent = the a2a.default decision. */
+  allowed_skills: z.array(ToolPatternSchema).max(256).optional(),
+  /** untrusted (default): every response taints the calling session. */
+  trust: z.enum(["trusted", "untrusted"]).default("untrusted"),
+  /** Taint labels recorded when this peer taints a session. */
+  taint_labels: z.array(TaintLabelSchema).min(1).max(16).optional(),
+  /** Let an already-tainted session still dispatch tasks to this peer (default false: TAINT_VIOLATION). */
+  allow_tainted_outbound: z.boolean().default(false),
+  /** Hard per-task spend cap in integer cents (the task must declare metadata.cost_cents). */
+  max_cost_cents: MinorAmountSchema.optional(),
+  /** Every task to this peer needs a human approval bound to its canonical params. */
+  require_approval: z.boolean().default(false),
+  approval_ttl_seconds: z.number().int().min(1).max(3600).default(300),
+  /** Outbound credential from the token broker (sent as an HTTP header). */
+  broker_auth: BrokerAuthSchema.optional(),
+  /** Static secret headers (vault / env / file references), scrubbed from every response. */
+  headers: z
+    .record(HeaderNameSchema, A2AHeaderSecretSchema)
+    .default({})
+    .superRefine((headers, ctx) => {
+      if (Object.keys(headers).length > 16) ctx.addIssue({ code: "custom", message: "At most 16 headers" });
+      for (const name of Object.keys(headers)) {
+        if (!HEADER_NAME.test(name)) ctx.addIssue({ code: "custom", path: [name], message: "Must be a valid HTTP header name" });
+        if (A2A_RESERVED_HEADERS.has(name.toLowerCase())) ctx.addIssue({ code: "custom", path: [name], message: "This header is controlled by the A2A gateway and cannot be set" });
+      }
+    }),
+});
+
+export const A2ASchema = z.strictObject({
+  /** Decision for peers without allowed_skills. Unknown peers are always denied (there is nowhere to route them). */
+  default: z.enum(["deny", "allow"]).default("deny"),
+  peers: z.record(A2APeerIdSchema, A2APeerSchema).refine((p) => Object.keys(p).length <= 256, "At most 256 peers").default({}),
+});
+
+export type A2APeer = z.infer<typeof A2APeerSchema>;
+export type A2AConfig = z.infer<typeof A2ASchema>;
+
+// ---------------------------------------------------------------------------
 // Policy document
 // ---------------------------------------------------------------------------
 
@@ -729,6 +839,8 @@ export const PolicySchema = z
     schema_pinning: SchemaPinningSchema.optional(),
     /** Credential broker: OAuth 2.1 scoped tokens and ephemeral secrets (zero standing secrets). */
     broker: BrokerSchema.optional(),
+    /** Agent-to-Agent gateway: peers, Agent Card pins, skills, taint and spend rules. */
+    a2a: A2ASchema.optional(),
   })
   .superRefine((policy, ctx) => {
     const seen = new Set<string>();
@@ -790,6 +902,26 @@ export const PolicySchema = z
             message: "Only ephemeral_secret providers can be injected into a process environment; inject OAuth tokens per call (broker_auth inject_as header | arg)",
           });
         }
+      }
+    }
+    for (const [peerId, peer] of Object.entries(policy.a2a?.peers ?? {})) {
+      const binding = peer.broker_auth;
+      if (binding === undefined) continue;
+      const path = ["a2a", "peers", peerId, "broker_auth"];
+      if (binding.inject_as !== "header") ctx.addIssue({ code: "custom", path: [...path, "inject_as"], message: "A2A peers accept broker credentials as an HTTP header only (inject_as: header)" });
+      const provider = brokerProvider(policy, binding.provider);
+      if (provider === undefined) {
+        ctx.addIssue({ code: "custom", path: [...path, "provider"], message: `Unknown broker provider "${binding.provider}"` });
+      } else if (provider.type === "oauth2") {
+        const excess = binding.scopes.filter((sc) => !provider.allowed_scopes.includes(sc));
+        if (excess.length > 0) ctx.addIssue({ code: "custom", path: [...path, "scopes"], message: `BROKER_SCOPE_DENIED: scopes ${excess.join(", ")} exceed provider "${binding.provider}" allowed_scopes` });
+        if (binding.scopes.length === 0) ctx.addIssue({ code: "custom", path: [...path, "scopes"], message: "An oauth2 binding must request at least one scope" });
+      } else if (binding.scopes.length > 0) {
+        ctx.addIssue({ code: "custom", path: [...path, "scopes"], message: "ephemeral_secret providers have no scopes" });
+      }
+      const header = (binding.name ?? "Authorization").toLowerCase();
+      if (A2A_RESERVED_HEADERS.has(header)) {
+        ctx.addIssue({ code: "custom", path: [...path, "name"], message: "This header is controlled by the A2A gateway and cannot be set" });
       }
     }
   });

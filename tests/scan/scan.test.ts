@@ -201,7 +201,7 @@ describe("static checks", () => {
     await writeJson(join(project, ".mcp.json"), {
       mcpServers: {
         fetch: { command: "uvx", args: ["mcp-server-fetch==2025.4.7"] },
-        filesystem: { command: "npx", args: ["-y", "gatezero-core@0.2.1", "run", "--policy", "/p/gatezero-policy.yaml", "--server", "filesystem"] },
+        filesystem: { command: "npx", args: ["-y", "gatezero-core@0.3.0", "run", "--policy", "/p/gatezero-policy.yaml", "--server", "filesystem"] },
       },
     });
     const { report } = await runScan(env);
@@ -296,7 +296,7 @@ describe("gatezero scan CLI", () => {
     const { code, io } = await cli(["--json"], (p) => writeJson(join(p, ".mcp.json"), RISKY));
     expect(code).toBe(0);
     const report = JSON.parse(io.out()) as ScanReport;
-    expect(report.version).toBe("0.2.1");
+    expect(report.version).toBe("0.3.0");
     expect(report.summary.CRITICAL).toBeGreaterThan(0);
     expect(report.summary.servers).toBe(7);
     expect(report.findings[0]).toEqual(expect.objectContaining({ code: expect.any(String), severity: "CRITICAL", file: expect.any(String), message: expect.any(String), fix: expect.any(String) }));
@@ -339,7 +339,7 @@ describe("gatezero scan CLI", () => {
     expect(policy.rules.find((r) => r.id === "stripe.deny-destructive")?.effect).toBe("deny");
 
     const wrapper = JSON.parse(wrapperText) as { mcpServers: Record<string, { command: string; args: string[]; env?: Record<string, string> }> };
-    expect(wrapper.mcpServers["github"]?.args).toEqual(["-y", "gatezero-core@0.2.1", "run", "--policy", join(project, "gatezero-policy.yaml"), "--server", "github"]);
+    expect(wrapper.mcpServers["github"]?.args).toEqual(["-y", "gatezero-core@0.3.0", "run", "--policy", join(project, "gatezero-policy.yaml"), "--server", "github"]);
     expect(wrapper.mcpServers["openai"]?.env).toEqual({ LOG_LEVEL: "debug" });
     expect(io.out()).toMatch(/Your original MCP configs were not modified/);
 

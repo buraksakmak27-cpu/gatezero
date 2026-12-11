@@ -30,6 +30,12 @@
  *   gatezero compliance export --policy <path> [--audit <path>] [--receipts <dir>] [--key <private.pem>]
  *                [--framework all|aiuc-1,dora,soc2] [--out <bundle.json>] [--markdown <report.md>] [--strict]
  *   gatezero compliance verify <bundle.json> [--public-key <pub.pem>] [--allow-unsigned]
+  gatezero a2a run --policy <path> [--port <n>] [--host 127.0.0.1]
+               [--signing-key-env <ENV> | --signing-key-file <path>] [--approval-token-env <ENV>] [--approval-port <n>]
+               Agent-to-Agent gateway: POST /a2a/<peerId> (JSON-RPC) is authorized, card-pinned, taint-checked,
+               metered, scrubbed, audited and receipted before it reaches the peer
+  gatezero a2a pin <agent-url> [--update --policy <path> --peer <id>]
+               Fetch /.well-known/agent.json, screen it for poisoning and print (or write) its sha256 card_pin
  *   gatezero token mint --signing-key <root.key> --principal <id> --subject <agent>
  *                --subject-key <agent.pub> --servers <a,b> --tools <x,y>
  *                (--ttl <seconds> | --expires-at <iso>) [--max-depth <n>] [--out <chain.json>]
@@ -54,6 +60,7 @@
  * `run` and `learn` speak MCP over stdio: stdout carries ONLY JSON-RPC
  * frames; every human-readable message goes to stderr.
  */
+import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { chmod, mkdir, open, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
@@ -87,6 +94,8 @@ import { resolveServerCredentials, SecretResolutionError } from "./config/secret
 import { loadPolicyFromFile } from "./policy/loader.js";
 import type { Policy } from "./policy/schema.js";
 import { connectDownstream, type DownstreamConnection } from "./proxy/downstream.js";
+import { IsolationError } from "./proxy/isolation.js";
+import type { AuditEvent } from "./audit/entry.js";
 import { createGatewayServer, Gateway } from "./proxy/gateway.js";
 import { Document, parseDocument } from "yaml";
 import { resolveCredentials } from "./config/secrets.js";
@@ -117,6 +126,8 @@ import {
   vaultPathFrom,
 } from "./broker/index.js";
 import { VERSION } from "./version.js";
+import { A2AGateway, agentCardUrl, detectAgentCardPoisoning, fetchAgentCard, resolvePeerSecrets, startA2AServer, verifyAgentCard, AgentCardSchema } from "./a2a/index.js";
+import { DownstreamUrlSchema } from "./policy/schema.js";
 import {
   ComplianceError,
   formatComplianceMarkdown,
@@ -511,16 +522,72 @@ async function startGatewayStack(values: GatewayFlagValues, io: CliIO, log: (mes
 
   // 6. Downstream MCP server (minimal env + this server's credentials only)
   let downstream: DownstreamConnection;
+  const isolationConfig = server.transport !== "http" ? server.isolation : undefined;
+  const auditIsolation = async (eventType: "process_isolation_applied" | "isolation_degraded" | "isolation_violation", reason: string, details: AuditEvent["isolation"]): Promise<void> => {
+    await audit.log({
+      eventType,
+      requestId: randomUUID(),
+      server: serverId,
+      tool: "",
+      policyHash: loaded.policyHash,
+      reason,
+      arguments: {},
+      ...(eventType === "isolation_violation" ? { effect: "deny" as const } : {}),
+      isolation: details,
+    });
+  };
+  const isolationBase = (code?: string): AuditEvent["isolation"] => ({
+    envMode: isolationConfig?.env_mode ?? "minimal",
+    sandbox: "none",
+    osSandbox: isolationConfig?.os_sandbox ?? "off",
+    cwdConfined: isolationConfig?.allowed_cwd !== undefined,
+    ...(code !== undefined ? { code } : {}),
+  });
   try {
     downstream = await connectDownstream({
       config: server,
       secrets,
       parentEnv: io.env,
+      baseDir,
       onClose: () => log(`downstream server "${serverId}" disconnected; tool calls will fail closed`),
+      onIsolationViolation: (event) => {
+        log(`isolation violation on "${serverId}": ${event.message}; tool calls will fail closed`);
+        auditIsolation("isolation_violation", event.message, isolationBase(event.code)).catch((err: unknown) => log(`could not audit isolation violation: ${errorMessage(err)}`));
+      },
     });
   } catch (err: unknown) {
     await approvalApi.close();
+    if (err instanceof IsolationError) {
+      try {
+        await auditIsolation("isolation_violation", err.message, isolationBase(err.code));
+      } catch (auditErr: unknown) {
+        log(`could not audit isolation violation: ${errorMessage(auditErr)}`);
+      }
+    }
     return fail(`cannot ${server.transport === "http" ? "connect to" : "start"} downstream server "${serverId}": ${errorMessage(err)}`);
+  }
+  const plan = downstream.isolation;
+  if (plan !== undefined) {
+    const details: AuditEvent["isolation"] = {
+      envMode: plan.envMode,
+      sandbox: plan.sandbox,
+      osSandbox: plan.osSandbox,
+      cwdConfined: plan.cwd !== undefined,
+      maxOutputBytes: plan.maxOutputBytes,
+      ...(plan.callTimeoutMs !== undefined ? { callTimeoutMs: plan.callTimeoutMs } : {}),
+    };
+    try {
+      if (plan.degraded) {
+        await auditIsolation("isolation_degraded", `OS sandbox unavailable (${plan.degradedReason ?? "unknown"}): cross-platform isolation only`, details);
+        log(`WARNING: os_sandbox auto degraded for "${serverId}": ${plan.degradedReason ?? "unknown"}; strict env, cwd confinement, output cap and timeout still apply`);
+      }
+      await auditIsolation("process_isolation_applied", `stdio isolation: env ${plan.envMode}, sandbox ${plan.sandbox}${plan.cwd !== undefined ? ", cwd confined" : ""}`, details);
+    } catch (err: unknown) {
+      await downstream.close().catch(() => undefined);
+      await approvalApi.close();
+      return fail(`audit log write failed: ${errorMessage(err)}`);
+    }
+    log(`process isolation: env ${plan.envMode}, OS sandbox ${plan.sandbox}${plan.degraded ? " (degraded)" : ""}, max output ${plan.maxOutputBytes} bytes${plan.callTimeoutMs !== undefined ? `, call timeout ${plan.callTimeoutMs} ms` : ""}`);
   }
 
   // 7. The one Gateway (same pipeline for stdio and HTTP)
@@ -1883,6 +1950,11 @@ async function complianceCommand(args: readonly string[], io: CliIO): Promise<nu
         return await complianceExport(rest, io);
       case "verify":
         return await complianceVerify(rest, io);
+      case "help":
+      case "--help":
+      case "-h":
+        io.stdout.write(COMPLIANCE_USAGE);
+        return 0;
       default:
         throw new UsageError("compliance needs a subcommand: export | verify");
     }
@@ -1991,6 +2063,221 @@ async function complianceVerify(args: readonly string[], io: CliIO): Promise<num
   return 0;
 }
 
+const COMPLIANCE_USAGE = `gatezero compliance - Ed25519-signed AIUC-1 / EU DORA / SOC 2 evidence pack
+
+  gatezero compliance export --policy <path> [--audit <audit.jsonl>] [--receipts <dir>]
+               [--key <private.pem> | --key-env <ENV>] [--public-key <pub.pem>]
+               [--framework all|aiuc-1,dora,soc2] [--out <bundle.json>] [--markdown <report.md>] [--strict]
+  gatezero compliance verify <bundle.json> [--public-key <pub.pem>] [--allow-unsigned]
+
+Evidences technical runtime controls only; it is not a certification.
+`;
+
+// ---------------------------------------------------------------------------
+// a2a
+// ---------------------------------------------------------------------------
+
+const A2A_USAGE = `gatezero a2a - Agent-to-Agent (A2A) protocol gateway
+
+  gatezero a2a run --policy <path> [--port <n>] [--host 127.0.0.1]
+               [--signing-key-env <ENV> | --signing-key-file <path>]
+               [--approval-token-env <ENV>] [--approval-port <n>]
+      Local agents send A2A JSON-RPC (message/send, tasks/send, tasks/get, tasks/cancel) to
+      POST http://<host>:<port>/a2a/<peerId>   (optional headers: X-GateZero-Session, X-GateZero-Approval)
+      GET  http://<host>:<port>/a2a/<peerId>/.well-known/agent.json  returns the VERIFIED Agent Card.
+      Every task: peer/skill allowlist, Agent Card pin + poisoning check, session taint (IFC),
+      spend cap, approval, audit, broker credentials, response scrubbing, signed ActionReceipt
+      (X-GateZero-Receipt) and a signed X-GateZero-Taint header to the peer.
+
+  gatezero a2a pin <agent-url> [--update --policy <path> --peer <id>]
+      Fetch <origin>/.well-known/agent.json, screen it for hidden instructions and print its
+      sha256 card_pin (or write it to a2a.peers.<id>.card_pin).
+`;
+
+async function a2aCommand(args: readonly string[], io: CliIO): Promise<number> {
+  const [action, ...rest] = args;
+  switch (action) {
+    case "run":
+      return a2aRun(rest, io);
+    case "pin":
+      return a2aPin(rest, io);
+    case "help":
+    case "--help":
+    case "-h":
+      io.stdout.write(A2A_USAGE);
+      return 0;
+    default:
+      throw new UsageError("a2a needs a subcommand: run | pin (see gatezero a2a --help)");
+  }
+}
+
+function parsePort(text: string, flag: string): number {
+  const port = Number(text);
+  if (!/^\d+$/.test(text) || port > 65535) throw new UsageError(`Invalid ${flag}: ${text}`);
+  return port;
+}
+
+async function a2aRun(args: readonly string[], io: CliIO): Promise<number> {
+  const { values } = parse(args, {
+    policy: { type: "string" },
+    port: { type: "string" },
+    host: { type: "string" },
+    "signing-key-env": { type: "string" },
+    "signing-key-file": { type: "string" },
+    "approval-token-env": { type: "string" },
+    "approval-port": { type: "string" },
+  });
+  const log = (message: string): void => void io.stderr.write(`[gatezero a2a] ${message}\n`);
+  const fail = (message: string): number => {
+    log(`startup failed (fail-closed): ${message}`);
+    return 1;
+  };
+  const policyPath = resolve(required(values.policy, "--policy"));
+  const port = values.port !== undefined ? parsePort(values.port, "--port") : 0;
+  const approvalPort = values["approval-port"] !== undefined ? parsePort(values["approval-port"], "--approval-port") : 0;
+  const host = values.host ?? "127.0.0.1";
+  if (!isLoopbackHost(host)) return fail(`--host ${host}: the A2A gateway has no client authentication and only binds to loopback`);
+
+  const result = await loadPolicyFromFile(policyPath);
+  if (!result.ok) return fail(result.error.message);
+  const loaded = result.value;
+  const { policy } = loaded;
+  if (policy.a2a === undefined) return fail("the policy has no a2a section");
+  if (policy.audit === undefined) return fail("the policy must define an `audit` section");
+  const baseDir = dirname(policyPath);
+
+  let vault: Vault | undefined;
+  if (policyNeedsVault(policy)) {
+    try {
+      vault = await Vault.open(vaultPathFrom(io.env), vaultPassphraseFrom(io.env));
+    } catch (err: unknown) {
+      return fail(`vault: ${err instanceof VaultError ? err.message : "cannot open the vault"}`);
+    }
+  }
+  let broker: CredentialBroker | undefined;
+  let peerSecrets: Awaited<ReturnType<typeof resolvePeerSecrets>>;
+  try {
+    if (policy.broker !== undefined) broker = await CredentialBroker.fromPolicy(policy, { baseDir, env: io.env, vault });
+    peerSecrets = await resolvePeerSecrets(loaded, { baseDir, env: io.env, vault });
+  } catch (err: unknown) {
+    return fail(errorMessage(err));
+  }
+  let signer: SigningKey | undefined;
+  try {
+    signer = await signingKeyFrom(values, io);
+  } catch (err: unknown) {
+    return fail(errorMessage(err));
+  }
+  const redaction = redactionFrom(policy);
+  let audit: AuditLogger;
+  try {
+    audit = await AuditLogger.open({ path: resolve(baseDir, policy.audit.path), redaction, ...(signer !== undefined ? { signer } : {}) });
+  } catch (err: unknown) {
+    return fail(`audit log: ${errorMessage(err)}`);
+  }
+
+  const approvals = new ApprovalStore();
+  const tokenEnv = values["approval-token-env"];
+  let token: string;
+  try {
+    token = tokenEnv !== undefined ? readToken(io, tokenEnv) : generateApprovalToken();
+  } catch (err: unknown) {
+    return fail(errorMessage(err));
+  }
+  const ledger = policy.budget !== undefined ? new BudgetLedger(policy.budget) : undefined;
+  let approvalServer: ApprovalServer;
+  try {
+    approvalServer = await startApprovalServer({ store: approvals, token, port: approvalPort, ...(ledger !== undefined ? { budget: ledger } : {}) });
+  } catch (err: unknown) {
+    return fail(`approval server: ${errorMessage(err)}`);
+  }
+  const gateway = new A2AGateway({ loaded, audit, approvals, signer, broker, ledger, peerSecrets, redaction, log });
+  let server;
+  try {
+    server = await startA2AServer({ gateway, port, host });
+  } catch (err: unknown) {
+    await approvalServer.close();
+    return fail(`cannot listen on ${host}:${port}: ${errorMessage(err)}`);
+  }
+  log(`GateZero ${VERSION} A2A gateway | policy ${policy.name} (sha256 ${loaded.policyHash.slice(0, 16)}...)`);
+  log(`A2A endpoint: ${server.url}/a2a/<peerId>  peers: ${Object.keys(policy.a2a.peers).join(", ") || "(none)"}`);
+  log(`audit log: ${audit.path}${signer !== undefined ? ` (signed, key ${signer.keyId}; receipts + taint headers signed)` : " (NOT signed: no receipts / taint headers)"}`);
+  log(`approval server: ${approvalServer.url}${tokenEnv === undefined ? ` (ephemeral token: ${token})` : ` (token from ${tokenEnv})`}`);
+  const shutdown = waitForShutdown();
+  await shutdown.stopped;
+  log("shutting down");
+  shutdown.dispose();
+  await server.close();
+  await approvalServer.close();
+  await audit.flush();
+  return 0;
+}
+
+async function a2aPin(args: readonly string[], io: CliIO): Promise<number> {
+  const { values, positionals } = parse(args, { update: { type: "boolean" }, policy: { type: "string" }, peer: { type: "string" } }, true);
+  const [url, ...extra] = positionals;
+  if (url === undefined || extra.length > 0) throw new UsageError("a2a pin needs exactly one <agent-url>");
+  if (!DownstreamUrlSchema.safeParse(url).success) throw new UsageError("agent-url must be https:// (or http:// to a loopback host), without credentials");
+  const log = (message: string): void => void io.stderr.write(`[gatezero a2a pin] ${message}\n`);
+  let raw: unknown;
+  try {
+    raw = await fetchAgentCard(url);
+  } catch (err: unknown) {
+    log(`cannot fetch ${agentCardUrl(url)}: ${errorMessage(err)}`);
+    return 1;
+  }
+  const parsedCard = AgentCardSchema.safeParse(raw);
+  if (!parsedCard.success) {
+    log("the Agent Card does not match the A2A schema; not pinned");
+    return 1;
+  }
+  const findings = detectAgentCardPoisoning(parsedCard.data);
+  const verified = verifyAgentCard(raw, undefined, { detectPoisoning: false });
+  if (!verified.ok) {
+    log(verified.reason);
+    return 1;
+  }
+  if (findings.length > 0) {
+    log(`A2A_CARD_POISONED: the card contains hidden instructions; NOT pinned:`);
+    for (const f of findings.slice(0, 10)) log(`  ${f.code} in ${f.location} (${f.detail})`);
+    return 1;
+  }
+  const digest = verified.digest;
+  log(`${verified.card.name}: ${verified.card.skills.length} skill(s) [${verified.card.skills.map((s) => s.id).join(", ")}]`);
+  if (values.update !== true) {
+    io.stdout.write(`card_pin: "${digest}"\n`);
+    return 0;
+  }
+  const policyPath = resolve(required(values.policy, "--policy"));
+  const peerId = required(values.peer, "--peer");
+  const text = await readFile(policyPath, "utf8");
+  const current = parsePolicy(text);
+  if (!current.ok) {
+    log(`policy is invalid: ${current.error.message}`);
+    return 1;
+  }
+  const peer = current.value.policy.a2a?.peers[peerId];
+  if (peer === undefined) {
+    log(`a2a.peers.${peerId} is not defined in ${policyPath}`);
+    return 1;
+  }
+  if (new URL(peer.url).origin !== new URL(url).origin) {
+    log(`refusing: ${url} is not the origin of a2a.peers.${peerId}.url (${new URL(peer.url).origin})`);
+    return 1;
+  }
+  const doc = parseDocument(text, { version: "1.2", schema: "core", uniqueKeys: true, merge: false });
+  doc.setIn(["a2a", "peers", peerId, "card_pin"], digest);
+  const updated = doc.toString({ lineWidth: 0 });
+  const check = parsePolicy(updated);
+  if (!check.ok) {
+    log(`updated policy would be invalid; not written: ${check.error.message}`);
+    return 1;
+  }
+  await writeFile(policyPath, updated, "utf8");
+  log(`pinned a2a.peers.${peerId}.card_pin = ${digest} in ${policyPath}`);
+  return 0;
+}
+
 // ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
@@ -2039,6 +2326,8 @@ export async function main(argv: readonly string[], io: CliIO = defaultIO()): Pr
         return await vaultCommand(args, io);
       case "compliance":
         return await complianceCommand(args, io);
+      case "a2a":
+        return await a2aCommand(args, io);
       case "--version":
       case "version":
         io.stdout.write(`${VERSION}\n`);

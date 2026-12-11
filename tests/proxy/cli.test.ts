@@ -122,7 +122,7 @@ describe("usage errors", () => {
   it("--version prints to stdout", async () => {
     const io = captureIO();
     expect(await main(["--version"], io)).toBe(0);
-    expect(io.out()).toBe("0.2.1\n");
+    expect(io.out()).toBe("0.3.0\n");
   });
 });
 

@@ -292,6 +292,7 @@ export function policyNeedsVault(policy: Policy): boolean {
       if (provider.subject_token_ref !== undefined) refs.push(provider.subject_token_ref);
     } else refs.push(provider.source);
   }
+  for (const peer of Object.values(policy.a2a?.peers ?? {})) refs.push(...Object.values(peer.headers));
   return refs.some((r) => r.from === "vault");
 }
 

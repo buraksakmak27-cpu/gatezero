@@ -15,3 +15,4 @@ export * from "./accountability/index.js";
 export { main, VERSION, type CliIO } from "./cli.js";
 export * from "./verify/index.js";
 export * from "./compliance/index.js";
+export * from "./a2a/index.js";

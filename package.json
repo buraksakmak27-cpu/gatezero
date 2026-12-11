@@ -1,6 +1,6 @@
 {
   "name": "gatezero-core",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Deterministic, fail-closed MCP authorization gateway (AI Agent Action Control)",
   "license": "Apache-2.0",
   "type": "module",
@@ -40,6 +40,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "cross-spawn": "^7.0.5",
     "yaml": "^2.9.1",
     "zod": "^4.6.7"
   },

@@ -18,6 +18,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { CallToolResultSchema, type CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { verifyAuditLog, type AuditEntry } from "../src/audit/index.js";
 import { main as gatezeroCli } from "../src/cli.js";
+import { VERSION } from "../src/version.js";
 
 // ---------------------------------------------------------------------------
 // Terminal formatting (plain ANSI, honours NO_COLOR / non-TTY)
@@ -186,7 +187,7 @@ async function run(): Promise<void> {
   const dir = await mkdtemp(join(tmpdir(), "gatezero-demo-"));
 
   out();
-  out(c.bold("  GateZero Core v0.1 — prompt injection, live"));
+  out(c.bold(`  GateZero Core v${VERSION} — prompt injection, live`));
   out(c.dim("  The deterministic, fail-closed authorization layer for AI agents (MCP)."));
   out();
   out(c.dim("  An AI coding agent with a GitHub MCP server is asked to triage issues."));

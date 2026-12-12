@@ -122,7 +122,29 @@ describe("usage errors", () => {
   it("--version prints to stdout", async () => {
     const io = captureIO();
     expect(await main(["--version"], io)).toBe(0);
-    expect(io.out()).toBe("0.3.0\n");
+    expect(io.out()).toBe("0.3.1\n");
+  });
+
+  it("--help lists every subcommand, including a2a run and a2a pin", async () => {
+    const io = captureIO();
+    expect(await main(["--help"], io)).toBe(0);
+    expect(io.out()).toContain("gatezero a2a run --policy");
+    expect(io.out()).toContain("gatezero a2a pin <agent-url>");
+    expect(io.out()).toContain("gatezero pin --policy");
+    expect(io.err()).toBe("");
+  });
+
+  it.each([[["pin", "--help"]], [["pin", "-h"]], [["pin", "--server", "x", "--help"]]])("%j prints pin usage and exits 0 without an error", async (argv) => {
+    const io = captureIO();
+    expect(await main(argv, io)).toBe(0);
+    expect(io.out()).toMatch(/^gatezero pin - /);
+    expect(io.err()).toBe("");
+  });
+
+  it("pin: --help after -- belongs to the pinned command, not to pin", async () => {
+    const io = captureIO();
+    expect(await main(["pin", "--", "node", "--help"], io)).toBe(2); // --server is still required
+    expect(io.out()).toBe("");
   });
 });
 

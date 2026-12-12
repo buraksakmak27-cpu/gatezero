@@ -3,7 +3,7 @@
 *A reproducible benchmark of GateZero Core 0.2.0 against a raw MCP server. Every number below comes from `npm run benchmark`, and the script exits non-zero if any scenario behaves differently from what this report says.*
 
 ```bash
-git clone https://github.com/buraksakmak27-cpu/gatezero.git
+git clone https://github.com/gatezero-hq/gatezero.git
 cd gatezero && npm ci && npm run benchmark
 ```
 
@@ -136,7 +136,7 @@ These matter as much as the table.
 ## Reproduce, inspect, break it
 
 ```bash
-git clone https://github.com/buraksakmak27-cpu/gatezero.git
+git clone https://github.com/gatezero-hq/gatezero.git
 cd gatezero
 npm ci
 npm run benchmark                 # narrated run + Markdown summary (exit 1 on any deviation)

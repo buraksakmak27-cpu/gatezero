@@ -30,3 +30,5 @@ Thumbs.db
 
 # Local live-testing sandbox (keys, audit logs, workspace)
 sandbox/
+
+CLAUDE.md

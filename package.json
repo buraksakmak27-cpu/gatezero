@@ -1,8 +1,16 @@
 {
   "name": "gatezero-core",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Deterministic, fail-closed MCP authorization gateway (AI Agent Action Control)",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gatezero-hq/gatezero.git"
+  },
+  "homepage": "https://github.com/gatezero-hq/gatezero#readme",
+  "bugs": {
+    "url": "https://github.com/gatezero-hq/gatezero/issues"
+  },
   "type": "module",
   "engines": {
     "node": ">=20"

@@ -230,6 +230,12 @@ Usage:
                [--framework all|aiuc-1,dora,soc2] [--out <bundle.json>] [--markdown <report.md>] [--strict]
                Ed25519-signed AIUC-1 / EU DORA / SOC 2 evidence bundle (technical controls only)
   gatezero compliance verify <bundle.json> [--public-key <pub.pem>] [--allow-unsigned]
+  gatezero a2a run --policy <path> [--port <n>] [--host 127.0.0.1]
+               [--signing-key-env <ENV> | --signing-key-file <path>] [--approval-token-env <ENV>] [--approval-port <n>]
+               Agent-to-Agent (A2A) gateway: POST /a2a/<peerId> JSON-RPC is authorized, card-pinned,
+               taint-checked, metered, scrubbed, audited and receipted (see gatezero a2a --help)
+  gatezero a2a pin <agent-url> [--update --policy <path> --peer <id>]
+               Print (or write) the sha256 card_pin of an A2A Agent Card after a poisoning check
 
 The approval token is read from --token-env / --approval-token-env
 (default ${DEFAULT_TOKEN_ENV}).
@@ -1650,7 +1656,26 @@ async function scanCommand(args: readonly string[], io: CliIO): Promise<number> 
 // pin
 // ---------------------------------------------------------------------------
 
+const PIN_USAGE = `gatezero pin - exact sha256 tool schema pins for a downstream MCP server
+
+  gatezero pin --policy <path> --server <id> [--update] [--timeout <ms>]
+      Start the server as configured in the policy, read tools/list and print its pins
+      (--update writes them to servers.<id>.schema_pins, keeping comments).
+  gatezero pin --server <id> [--credential-env <ENV>]... [--timeout <ms>] -- <command> [args...]
+      Pin any server command without a policy.
+
+A pin is the SHA-256 of the tool's canonical {name, description, inputSchema}.
+Tools whose definitions hide instructions (TOOL_POISONING_DETECTED) are never pinned
+and make the command exit 1.
+`;
+
 async function pinCommand(args: readonly string[], io: CliIO): Promise<number> {
+  const separator = args.indexOf("--");
+  const own = separator === -1 ? args : args.slice(0, separator);
+  if (own.includes("--help") || own.includes("-h")) {
+    io.stdout.write(PIN_USAGE);
+    return 0;
+  }
   const { values, positionals } = parse(
     args,
     {
@@ -2336,8 +2361,13 @@ export async function main(argv: readonly string[], io: CliIO = defaultIO()): Pr
       case "help":
       case "--help":
       case "-h":
-        io.stderr.write(USAGE);
-        return command === undefined ? 2 : 0;
+        // Explicit help is output (pipeable); a missing command is a usage error.
+        if (command === undefined) {
+          io.stderr.write(USAGE);
+          return 2;
+        }
+        io.stdout.write(USAGE);
+        return 0;
       default:
         throw new UsageError(`Unknown command: ${command}`);
     }

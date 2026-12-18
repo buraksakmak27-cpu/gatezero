@@ -89,7 +89,9 @@ function npmPinned(spec: string): boolean {
 
 function pyPinned(spec: string): boolean {
   const m = /==\s*([^\s,;]+)$/.exec(spec) ?? /@([^@\s/]+)$/.exec(spec);
-  return m !== null && /^v?\d+(\.\d+)+([.-]?[A-Za-z0-9]+)*$/.test(m[1] ?? "");
+  if (m === null) return false;
+  const ref = m[1] ?? "";
+  return /^v?\d+(\.\d+)+([.-]?[A-Za-z0-9]+)*$/.test(ref) || /^[0-9a-f]{40}$/i.test(ref);
 }
 
 const NPX_VALUE_FLAGS = new Set(["-p", "--package", "-c", "--call", "--cache", "--registry", "--userconfig"]);
@@ -165,14 +167,43 @@ export function launchSpec(entry: McpServerEntry): LaunchSpec {
   }
 }
 
+const VCS_HOSTS = new Set(["github.com", "githubusercontent.com", "raw.githubusercontent.com", "gitlab.com", "bitbucket.org", "codeberg.org"]);
+
+/** Strip code-hosting origins (e.g. git+https://github.com/org/repo) so the host name isn't mistaken for a GitHub MCP server. */
+function stripVcsHost(raw: string): string {
+  const shorthand = /^(?:github|gitlab|bitbucket):(.+)$/i.exec(raw);
+  if (shorthand !== null) return shorthand[1] ?? "";
+  const scp = /^git@([^:]+):(.*)$/i.exec(raw);
+  if (scp !== null) {
+    const host = (scp[1] ?? "").toLowerCase().replace(/^www\./, "");
+    return VCS_HOSTS.has(host) ? (scp[2] ?? "") : raw;
+  }
+  const cleaned = raw.replace(/^git\+/i, "");
+  if (/^(?:https?|ssh):\/\//i.test(cleaned)) {
+    try {
+      const u = new URL(cleaned);
+      const host = u.hostname.toLowerCase().replace(/^www\./, "");
+      if (VCS_HOSTS.has(host)) return u.pathname;
+    } catch {
+      // fall through
+    }
+  }
+  return raw;
+}
+
 /** Lowercase identifier tokens describing what a server is (name, package, command, URL host). */
 export function serverTokens(server: McpServerEntry): Set<string> {
   const spec = launchSpec(server);
   const unwrapped = unwrapShellLauncher(server);
-  const parts = [server.name, spec.pkg ?? ""];
+  const parts = [server.name, spec.pkg !== undefined ? stripVcsHost(spec.pkg) : ""];
   if (spec.runner === "other") parts.push(commandBase(unwrapped.command ?? ""));
   // Local scripts: their last path segments say what they are (e.g. server-postgres/dist/index.js).
-  for (const a of unwrapped.args) if (!a.startsWith("-") && /[\\/]/.test(a)) parts.push(a.replace(/\\/g, "/").split("/").slice(-3).join("/"));
+  for (const a of unwrapped.args) {
+    if (!a.startsWith("-") && /[\\/]/.test(a)) {
+      const normalized = stripVcsHost(a).replace(/\\/g, "/");
+      parts.push(normalized.split("/").slice(-3).join("/"));
+    }
+  }
   if (server.url !== undefined) {
     try {
       parts.push(new URL(server.url).hostname, new URL(server.url).pathname);

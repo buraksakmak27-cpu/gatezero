@@ -1,5 +1,7 @@
 # GateZero Core
 
+> **Live:** [Top 100 MCP Server Security Scorecard & Instant Browser `mcp.json` Scanner →](https://gatezero-hq.github.io/gatezero/) (100% client-side, zero telemetry)
+
 **A deterministic, fail-closed firewall for AI agent actions: every MCP tool call and A2A task is allowed, denied or held for a human by plain code, never by a model, and leaves signed proof.**
 
 [![npm version](https://img.shields.io/npm/v/gatezero-core.svg)](https://www.npmjs.com/package/gatezero-core)

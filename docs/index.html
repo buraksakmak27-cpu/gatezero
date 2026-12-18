@@ -1,0 +1,587 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GateZero — MCP Security Scorecard & Instant mcp.json Scanner</title>
+  <meta name="description" content="Static security audit of the top 100 GitHub MCP server quickstarts + 100% browser-based mcp.json security scanner. Zero data leaves your browser." />
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --surface: #121722;
+      --surface-2: #181f2e;
+      --border: #252f45;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+      --accent: #38bdf8;
+      --grade-a: #22c55e;
+      --grade-b: #84cc16;
+      --grade-c: #eab308;
+      --grade-d: #f97316;
+      --grade-f: #ef4444;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.55;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .container { max-width: 1120px; margin: 0 auto; padding: 28px 20px 80px; }
+
+    /* Nav */
+    .nav {
+      display: flex; justify-content: space-between; align-items: center;
+      flex-wrap: wrap; gap: 12px; padding-bottom: 24px; border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 1.15rem; letter-spacing: -0.02em; }
+    .pill {
+      font-family: var(--mono); font-size: 0.72rem; padding: 3px 8px;
+      border-radius: 999px; background: rgba(56,189,248,0.12); color: var(--accent); border: 1px solid rgba(56,189,248,0.3);
+    }
+    .nav-links { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+    .btn {
+      display: inline-flex; align-items: center; gap: 6px; padding: 8px 14px;
+      border-radius: 8px; font-weight: 600; font-size: 0.88rem; cursor: pointer;
+      border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .btn:hover { border-color: var(--accent); text-decoration: none; }
+    .btn-primary { background: var(--accent); color: #06131f; border-color: var(--accent); }
+    .btn-primary:hover { background: #7dd3fc; border-color: #7dd3fc; }
+
+    /* Hero */
+    .hero { padding: 36px 0 24px; }
+    .hero h1 { font-size: clamp(1.75rem, 3.6vw, 2.65rem); line-height: 1.15; margin: 0 0 12px; letter-spacing: -0.03em; }
+    .hero p { color: var(--muted); max-width: 760px; font-size: 1.03rem; margin: 0 0 22px; }
+    .stats-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); gap: 14px; margin-top: 20px;
+    }
+    .stat-card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px;
+    }
+    .stat-val { font-family: var(--mono); font-size: 1.85rem; font-weight: 800; line-height: 1.1; }
+    .stat-label { color: var(--muted); font-size: 0.84rem; margin-top: 6px; }
+    .danger { color: var(--grade-f); }
+    .warn { color: var(--grade-d); }
+
+    /* Card / Scanner */
+    .section { margin-top: 36px; }
+    .section-title { font-size: 1.35rem; margin: 0 0 6px; letter-spacing: -0.02em; }
+    .section-sub { color: var(--muted); font-size: 0.92rem; margin: 0 0 16px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 20px;
+    }
+    .scanner-grid { display: grid; grid-template-columns: 1.1fr 0.9fr; gap: 20px; }
+    @media (max-width: 860px) { .scanner-grid { grid-template-columns: 1fr; } }
+    textarea {
+      width: 100%; min-height: 270px; background: #080b10; color: #dbe7ff;
+      border: 1px solid var(--border); border-radius: 10px; padding: 14px;
+      font-family: var(--mono); font-size: 0.83rem; resize: vertical; outline: none;
+    }
+    textarea:focus { border-color: var(--accent); }
+    .toolbar { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; align-items: center; }
+    .privacy-note { font-size: 0.78rem; color: var(--muted); margin-left: auto; }
+
+    /* Result panel */
+    .result-box {
+      background: #0d121c; border: 1px solid var(--border); border-radius: 10px; padding: 16px;
+      display: flex; flex-direction: column; gap: 14px; min-height: 270px;
+    }
+    .score-header { display: flex; align-items: center; gap: 16px; }
+    .grade-big {
+      width: 64px; height: 64px; border-radius: 12px; display: flex; align-items: center; justify-content: center;
+      font-family: var(--mono); font-size: 2rem; font-weight: 900; flex-shrink: 0;
+    }
+    .grade-pill {
+      display: inline-flex; align-items: center; justify-content: center; min-width: 30px; height: 26px;
+      border-radius: 6px; font-family: var(--mono); font-weight: 800; font-size: 0.85rem; padding: 0 8px;
+    }
+    .g-A { background: rgba(34,197,94,0.16); color: var(--grade-a); border: 1px solid rgba(34,197,94,0.4); }
+    .g-B { background: rgba(132,204,22,0.16); color: var(--grade-b); border: 1px solid rgba(132,204,22,0.4); }
+    .g-C { background: rgba(234,179,8,0.16); color: var(--grade-c); border: 1px solid rgba(234,179,8,0.4); }
+    .g-D { background: rgba(249,115,22,0.16); color: var(--grade-d); border: 1px solid rgba(249,115,22,0.4); }
+    .g-F { background: rgba(239,68,68,0.16); color: var(--grade-f); border: 1px solid rgba(239,68,68,0.4); }
+
+    .finding-item {
+      border-left: 3px solid var(--grade-f); background: rgba(255,255,255,0.025);
+      padding: 9px 12px; border-radius: 0 8px 8px 0; font-size: 0.85rem;
+    }
+    .finding-item.MEDIUM { border-left-color: var(--grade-d); }
+    .finding-item.LOW { border-left-color: var(--grade-c); }
+    .finding-rule { font-family: var(--mono); font-weight: 700; font-size: 0.78rem; }
+    .finding-detail { color: var(--muted); margin-top: 2px; }
+    .cmd-box {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      background: #070a0f; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+      font-family: var(--mono); font-size: 0.82rem; color: #a5f3fc;
+    }
+    pre.fix-code {
+      margin: 0; background: #070a0f; border: 1px solid var(--border); border-radius: 8px;
+      padding: 12px; font-family: var(--mono); font-size: 0.76rem; overflow-x: auto; max-height: 200px;
+    }
+
+    /* Filters + Table */
+    .table-controls { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 14px; }
+    .search-input {
+      flex: 1; min-width: 220px; padding: 9px 12px; border-radius: 8px;
+      border: 1px solid var(--border); background: #080b10; color: var(--text); font-size: 0.9rem;
+    }
+    .filter-btn {
+      padding: 7px 12px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--surface-2); color: var(--muted); font-family: var(--mono);
+      font-size: 0.82rem; font-weight: 700; cursor: pointer;
+    }
+    .filter-btn.active { border-color: var(--accent); color: var(--text); background: rgba(56,189,248,0.14); }
+    .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+    th, td { padding: 11px 14px; text-align: left; border-bottom: 1px solid var(--border); }
+    th { background: var(--surface-2); color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; }
+    tr:hover td { background: rgba(255,255,255,0.02); }
+    .tag {
+      display: inline-block; font-family: var(--mono); font-size: 0.72rem;
+      padding: 2px 7px; border-radius: 6px; margin: 2px 4px 2px 0;
+      background: rgba(239,68,68,0.12); color: #fca5a5; border: 1px solid rgba(239,68,68,0.28);
+    }
+    .tag.med { background: rgba(249,115,22,0.12); color: #fdba74; border-color: rgba(249,115,22,0.28); }
+    .tag.low { background: rgba(234,179,8,0.1); color: #fde047; border-color: rgba(234,179,8,0.25); }
+    .tag.ok { background: rgba(34,197,94,0.12); color: #86efac; border-color: rgba(34,197,94,0.28); }
+    .detail-sub { display: block; color: var(--muted); font-size: 0.76rem; margin-top: 3px; font-family: var(--mono); }
+    .footer { margin-top: 48px; padding-top: 20px; border-top: 1px solid var(--border); color: var(--muted); font-size: 0.84rem; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <nav class="nav">
+      <div class="brand">
+        <span>GateZero</span>
+        <span class="pill">APACHE-2.0 · DETERMINISTIC</span>
+      </div>
+      <div class="nav-links">
+        <a class="btn" href="#scanner">Instant Scanner</a>
+        <a class="btn" href="#scorecard">Top 100 Scorecard</a>
+        <a class="btn btn-primary" href="https://github.com/gatezero-hq/gatezero" target="_blank" rel="noopener">★ Star on GitHub</a>
+      </div>
+    </nav>
+
+    <header class="hero">
+      <h1 id="headline">State of MCP Security: Top 100 Server Quickstart Audit</h1>
+      <p>
+        We statically audited the copy-paste README quickstart configs of the most popular GitHub MCP servers.
+        Static rules only — zero LLM-as-a-judge, 100% reproducible via open-source script.
+      </p>
+      <div class="stats-grid" id="statsGrid">
+        <div class="stat-card"><div class="stat-val danger" id="statAnyRisk">—</div><div class="stat-label">Ship ≥1 High/Medium default config risk</div></div>
+        <div class="stat-card"><div class="stat-val danger" id="statUnpinned">—</div><div class="stat-label">Recommend unpinned <code>npx</code>/<code>uvx</code>/Docker</div></div>
+        <div class="stat-card"><div class="stat-val warn" id="statPlaintext">—</div><div class="stat-label">Put plaintext API keys in JSON config</div></div>
+        <div class="stat-card"><div class="stat-val" id="statGradeDF">—</div><div class="stat-label">Scored <strong>D</strong> or <strong>F</strong> on default quickstart</div></div>
+      </div>
+    </header>
+
+    <!-- INSTANT BROWSER SCANNER -->
+    <section class="section" id="scanner">
+      <h2 class="section-title">Instant <code>mcp.json</code> Security Scanner</h2>
+      <p class="section-sub">
+        Paste your <code>claude_desktop_config.json</code>, Cursor <code>mcp.json</code>, or Windsurf config below.
+        Runs <strong>100% locally in your browser</strong> — zero network requests, zero secrets uploaded.
+      </p>
+      <div class="card">
+        <div class="scanner-grid">
+          <div>
+            <textarea id="configInput" spellcheck="false" placeholder='{
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "ghp_example123" }
+    }
+  }
+}'></textarea>
+            <div class="toolbar">
+              <button class="btn btn-primary" id="scanBtn">Scan Config</button>
+              <button class="btn" id="loadSampleBtn">Load Vulnerable Example</button>
+              <button class="btn" id="clearBtn">Clear</button>
+              <span class="privacy-note">🔒 100% client-side JS · Zero telemetry</span>
+            </div>
+          </div>
+
+          <div class="result-box" id="scanResult">
+            <div style="color: var(--muted); font-size: 0.9rem;">
+              Click <strong>Scan Config</strong> or <strong>Load Vulnerable Example</strong> to inspect your MCP config for:
+              <ul style="padding-left: 18px; margin: 10px 0;">
+                <li>Unpinned <code>npx</code> / <code>uvx</code> / Docker <code>:latest</code> supply-chain risk</li>
+                <li>Plaintext API tokens &amp; Bearer headers in JSON</li>
+                <li>Secrets leaked via CLI flags (visible in <code>ps</code> / logs)</li>
+                <li>Non-TLS remote endpoints &amp; disabled TLS verification</li>
+              </ul>
+            </div>
+            <div class="cmd-box">
+              <span>npx gatezero-core scan</span>
+              <button class="btn" style="padding:4px 10px; font-size:0.76rem;" onclick="copyText('npx gatezero-core scan', this)">Copy CLI</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TOP 100 SCORECARD -->
+    <section class="section" id="scorecard">
+      <h2 class="section-title">Top MCP Server Quickstart Scorecard</h2>
+      <p class="section-sub" id="auditMeta">
+        Scope: Evaluates default README setup snippets developers copy-paste into clients, not server source code vulnerabilities.
+        Maintainers who update their README can open an issue or PR to re-scan.
+      </p>
+
+      <div class="table-controls">
+        <input type="text" id="searchInput" class="search-input" placeholder="Search repo (e.g. github, figma, notion, atlassian)..." />
+        <button class="filter-btn active" data-grade="ALL">ALL</button>
+        <button class="filter-btn" data-grade="F">F</button>
+        <button class="filter-btn" data-grade="D">D</button>
+        <button class="filter-btn" data-grade="C">C</button>
+        <button class="filter-btn" data-grade="B">B</button>
+        <button class="filter-btn" data-grade="A">A</button>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Repository</th>
+              <th>Stars</th>
+              <th>Grade</th>
+              <th>Score</th>
+              <th>Default Quickstart Findings</th>
+            </tr>
+          </thead>
+          <tbody id="scoreTableBody">
+            <tr><td colspan="6" style="color:var(--muted);">Loading audit dataset...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <strong>Beyond static configs:</strong> Pinning versions stops silent supply-chain drift, but runtime prompt injection, tool schema rug-pulls, and data exfiltration happen live.
+      <a href="https://github.com/gatezero-hq/gatezero" target="_blank" rel="noopener">GateZero Core</a> adds deterministic SHA-256 schema pinning, IFC taint tracking, secret scrubbing, and Ed25519 audit receipts in &lt;2ms with zero LLM-as-a-judge.
+    </footer>
+  </div>
+
+  <script>
+    const SAMPLE_CONFIG = `{
+  "mcpServers": {
+    "figma": {
+      "command": "npx",
+      "args": ["-y", "figma-developer-mcp", "--figma-api-key=figd_live_example_928374"]
+    },
+    "atlassian": {
+      "command": "uvx",
+      "args": ["mcp-atlassian"],
+      "env": {
+        "JIRA_API_TOKEN": "ATATT3xFfGF0_plaintext_token_here"
+      }
+    },
+    "internal-api": {
+      "url": "http://mcp.internal.company.com/sse",
+      "headers": {
+        "Authorization": "Bearer sk-live-secret-token"
+      }
+    }
+  }
+}`;
+
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, c => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[c]));
+    }
+
+    function copyText(text, btn) {
+      navigator.clipboard?.writeText(text).then(() => {
+        const orig = btn.textContent;
+        btn.textContent = "Copied!";
+        setTimeout(() => btn.textContent = orig, 1400);
+      });
+    }
+
+    function gradeFromScore(score) {
+      if (score >= 90) return "A";
+      if (score >= 75) return "B";
+      if (score >= 60) return "C";
+      if (score >= 40) return "D";
+      return "F";
+    }
+
+    function scanConfigText(raw) {
+      const cleaned = raw.replace(/,\s*([}\]])/g, "$1");
+      let parsed;
+      try {
+        parsed = JSON.parse(cleaned);
+      } catch (err) {
+        return { error: "Invalid JSON: " + err.message };
+      }
+
+      const servers = parsed.mcpServers && typeof parsed.mcpServers === "object"
+        ? parsed.mcpServers
+        : (parsed.servers && typeof parsed.servers === "object" ? parsed.servers : parsed);
+
+      const findings = [];
+      const hardened = JSON.parse(JSON.stringify(parsed));
+      const hardenedServers = hardened.mcpServers || hardened.servers || hardened;
+
+      const secretKeyRe = /(API_KEY|TOKEN|SECRET|PASSWORD|PASS|AUTH|CREDENTIAL|PAT|KEY)$/i;
+      const cliFlagSecretRe = /^--[a-z0-9-]*(api-key|token|secret|password|auth|key)(=.+)?$/i;
+
+      let serverCount = 0;
+      for (const [name, cfg] of Object.entries(servers || {})) {
+        if (!cfg || typeof cfg !== "object") continue;
+        serverCount++;
+        const cmd = String(cfg.command || "").trim();
+        const args = Array.isArray(cfg.args) ? cfg.args.map(String) : [];
+
+        // 1. Unpinned execution
+        if (cmd === "npx" || cmd.endsWith("/npx")) {
+          const pkg = args.find(a => !a.startsWith("-") && !a.startsWith("/") && !a.startsWith("http"));
+          if (pkg && !/@\d/.test(pkg) && !pkg.endsWith(".js")) {
+            findings.push({
+              server: name, rule: "UNPINNED_EXECUTION", severity: "HIGH", penalty: 35,
+              detail: `Unpinned npx package "${pkg}" pulls upstream changes silently on launch.`,
+              fix: `Pin an explicit version, e.g. "${pkg}@<exact-version>".`
+            });
+          }
+        } else if (cmd === "uvx" || cmd.endsWith("/uvx")) {
+          const pkg = args.find(a => !a.startsWith("-"));
+          if (pkg && !pkg.includes("==") && !/@\d/.test(pkg)) {
+            findings.push({
+              server: name, rule: "UNPINNED_EXECUTION", severity: "HIGH", penalty: 35,
+              detail: `Unpinned uvx package "${pkg}" executes unreviewed upstream updates.`,
+              fix: `Pin exact version, e.g. "${pkg}==<exact-version>".`
+            });
+          }
+        } else if (cmd === "docker") {
+          const img = [...args].reverse().find(a => a.includes("/") && !a.startsWith("-") && !a.startsWith("http"));
+          if (img && !img.includes("@sha256:") && (!img.split("/").pop().includes(":") || img.endsWith(":latest"))) {
+            findings.push({
+              server: name, rule: "UNPINNED_EXECUTION", severity: "HIGH", penalty: 35,
+              detail: `Mutable Docker image "${img}" without version tag or @sha256 digest.`,
+              fix: `Pin an immutable digest: "${img.split(":")[0]}@sha256:<digest>".`
+            });
+          }
+        }
+
+        // 2. Plaintext secrets in env
+        if (cfg.env && typeof cfg.env === "object") {
+          for (const [k, v] of Object.entries(cfg.env)) {
+            const val = String(v ?? "").trim();
+            if (secretKeyRe.test(k) && val && !val.startsWith("${") && !val.startsWith("$")) {
+              findings.push({
+                server: name, rule: "PLAINTEXT_SECRET_CONFIG", severity: "HIGH", penalty: 35,
+                detail: `Plaintext secret in env.${k} stored directly in JSON config.`,
+                fix: `Inject via OS keychain / secret manager or "\${${k}}".`
+              });
+              if (hardenedServers[name]?.env) hardenedServers[name].env[k] = `\${${k}}`;
+            }
+            if (k === "NODE_TLS_REJECT_UNAUTHORIZED" && val === "0") {
+              findings.push({
+                server: name, rule: "INSECURE_TRANSPORT", severity: "MEDIUM", penalty: 15,
+                detail: `TLS certificate verification disabled via NODE_TLS_REJECT_UNAUTHORIZED=0.`,
+                fix: `Remove NODE_TLS_REJECT_UNAUTHORIZED=0 and trust the proper CA cert.`
+              });
+            }
+          }
+        }
+
+        // 3. Plaintext Bearer header
+        if (cfg.headers && typeof cfg.headers === "object") {
+          for (const [hk, hv] of Object.entries(cfg.headers)) {
+            const val = String(hv ?? "").trim();
+            if (/^authorization$/i.test(hk) && /^(bearer|basic)\s+(?!\$\{)/i.test(val)) {
+              findings.push({
+                server: name, rule: "PLAINTEXT_SECRET_CONFIG", severity: "HIGH", penalty: 35,
+                detail: `Plaintext Authorization header hardcoded in JSON config.`,
+                fix: `Replace with runtime secret injection: "Bearer \${MCP_AUTH_TOKEN}".`
+              });
+              if (hardenedServers[name]?.headers) hardenedServers[name].headers[hk] = "Bearer ${MCP_AUTH_TOKEN}";
+            }
+          }
+        }
+
+        // 4. Secrets in CLI flags
+        args.forEach((arg, idx) => {
+          if (cliFlagSecretRe.test(arg)) {
+            findings.push({
+              server: name, rule: "CLI_FLAG_SECRET", severity: "MEDIUM", penalty: 15,
+              detail: `Secret passed via CLI flag "${arg.split("=")[0]}" — exposed in ps/Task Manager and debug logs.`,
+              fix: `Move secret from CLI args into an injected environment variable.`
+            });
+            if (hardenedServers[name]?.args?.[idx] && arg.includes("=")) {
+              const flag = arg.split("=")[0];
+              hardenedServers[name].args[idx] = `${flag}=\${SECRET_FROM_ENV}`;
+            }
+          }
+        });
+
+        // 5. Non-TLS remote URL
+        const remoteUrl = String(cfg.url || cfg.serverUrl || cfg.endpoint || "");
+        if (/^http:\/\/(?!localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])/i.test(remoteUrl)) {
+          findings.push({
+            server: name, rule: "INSECURE_TRANSPORT", severity: "MEDIUM", penalty: 15,
+            detail: `Remote MCP endpoint uses unencrypted HTTP (${remoteUrl}).`,
+            fix: `Switch endpoint to HTTPS.`
+          });
+          if (hardenedServers[name]?.url) hardenedServers[name].url = remoteUrl.replace(/^http:\/\//i, "https://");
+        }
+      }
+
+      if (serverCount === 0) {
+        return { error: "No MCP server entries detected. Paste a JSON object containing mcpServers." };
+      }
+
+      // Deduct once per unique rule category so multi-server configs still map cleanly to 0–100
+      const uniquePenalties = new Map();
+      for (const f of findings) {
+        if (!uniquePenalties.has(f.rule)) uniquePenalties.set(f.rule, f.penalty);
+      }
+      let score = 100;
+      for (const p of uniquePenalties.values()) score -= p;
+      score = Math.max(0, score);
+
+      return {
+        serverCount,
+        score,
+        grade: gradeFromScore(score),
+        findings,
+        hardenedJson: JSON.stringify(hardened, null, 2)
+      };
+    }
+
+    function renderScanResult(res) {
+      const box = document.getElementById("scanResult");
+      if (res.error) {
+        box.innerHTML = `<div class="finding-item"><div class="finding-rule">PARSE ERROR</div><div class="finding-detail">${esc(res.error)}</div></div>`;
+        return;
+      }
+      const tweetText = encodeURIComponent(
+        `Just scanned my local mcp.json with GateZero's offline MCP security scanner — scored ${res.grade} (${res.score}/100, ${res.findings.length} findings). Check yours (100% browser-side): ` + window.location.href
+      );
+      const findingsHtml = res.findings.length
+        ? res.findings.map(f => `
+            <div class="finding-item ${esc(f.severity)}">
+              <div class="finding-rule">[${esc(f.severity)}] ${esc(f.rule)} · server: ${esc(f.server)}</div>
+              <div class="finding-detail">${esc(f.detail)}<br/><strong>Fix:</strong> ${esc(f.fix)}</div>
+            </div>`).join("")
+        : `<div class="finding-item" style="border-left-color:var(--grade-a);"><div class="finding-rule" style="color:var(--grade-a);">CLEAN STATIC CONFIG</div><div class="finding-detail">No unpinned packages, plaintext secrets, CLI flag keys, or non-TLS endpoints found.</div></div>`;
+
+      box.innerHTML = `
+        <div class="score-header">
+          <div class="grade-big g-${esc(res.grade)}">${esc(res.grade)}</div>
+          <div>
+            <div style="font-size:1.15rem; font-weight:700;">Score: ${res.score}/100 <span style="color:var(--muted); font-size:0.88rem; font-weight:400;">(${res.serverCount} server${res.serverCount > 1 ? "s" : ""}, ${res.findings.length} finding${res.findings.length !== 1 ? "s" : ""})</span></div>
+            <div style="margin-top:6px; display:flex; gap:8px; flex-wrap:wrap;">
+              <a class="btn" style="padding:5px 10px; font-size:0.78rem;" target="_blank" rel="noopener" href="https://twitter.com/intent/tweet?text=${tweetText}">Share Score on X</a>
+              <button class="btn" style="padding:5px 10px; font-size:0.78rem;" id="copyFixBtn">Copy Redacted JSON</button>
+            </div>
+          </div>
+        </div>
+        ${findingsHtml}
+        <div>
+          <div style="font-size:0.78rem; color:var(--muted); margin-bottom:6px;">Suggested redacted config (pin exact versions manually):</div>
+          <pre class="fix-code">${esc(res.hardenedJson)}</pre>
+        </div>
+        <div class="cmd-box">
+          <span>npx gatezero-core scan</span>
+          <button class="btn" style="padding:4px 10px; font-size:0.76rem;" onclick="copyText('npx gatezero-core scan', this)">Copy CLI</button>
+        </div>
+      `;
+      document.getElementById("copyFixBtn")?.addEventListener("click", (e) => copyText(res.hardenedJson, e.target));
+    }
+
+    document.getElementById("scanBtn").addEventListener("click", () => {
+      renderScanResult(scanConfigText(document.getElementById("configInput").value));
+    });
+    document.getElementById("loadSampleBtn").addEventListener("click", () => {
+      document.getElementById("configInput").value = SAMPLE_CONFIG;
+      renderScanResult(scanConfigText(SAMPLE_CONFIG));
+    });
+    document.getElementById("clearBtn").addEventListener("click", () => {
+      document.getElementById("configInput").value = "";
+    });
+
+    // Load Top 100 Dataset
+    let allRepos = [];
+    let activeGrade = "ALL";
+
+    function renderTable() {
+      const q = document.getElementById("searchInput").value.trim().toLowerCase();
+      const filtered = allRepos.filter(r => {
+        if (activeGrade !== "ALL" && r.grade !== activeGrade) return false;
+        if (q && !r.repo.toLowerCase().includes(q) && !(r.description || "").toLowerCase().includes(q)) return false;
+        return true;
+      });
+      const tbody = document.getElementById("scoreTableBody");
+      if (!filtered.length) {
+        tbody.innerHTML = `<tr><td colspan="6" style="color:var(--muted);">No matching repositories.</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = filtered.map((r, i) => {
+        const tags = r.findings.length
+          ? r.findings.map(f => {
+              const cls = f.severity === "HIGH" ? "" : (f.severity === "MEDIUM" ? "med" : "low");
+              return `<span class="tag ${cls}" title="${esc(f.detail)}">${esc(f.rule)}</span>`;
+            }).join("")
+          : `<span class="tag ok">CLEAN DEFAULT</span>`;
+        const details = r.findings.filter(f => f.severity !== "LOW").map(f => f.detail).join(" · ");
+        return `
+          <tr>
+            <td style="color:var(--muted); font-family:var(--mono);">${i + 1}</td>
+            <td>
+              <a href="${esc(r.url)}" target="_blank" rel="noopener"><strong>${esc(r.repo)}</strong></a>
+              <span class="detail-sub">${esc(r.description || "")}</span>
+            </td>
+            <td style="font-family:var(--mono);">${Number(r.stars).toLocaleString()}</td>
+            <td><span class="grade-pill g-${esc(r.grade)}">${esc(r.grade)}</span></td>
+            <td style="font-family:var(--mono);">${r.score}</td>
+            <td>${tags}${details ? `<span class="detail-sub">${esc(details)}</span>` : ""}</td>
+          </tr>
+        `;
+      }).join("");
+    }
+
+    document.getElementById("searchInput").addEventListener("input", renderTable);
+    document.querySelectorAll(".filter-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".filter-btn").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        activeGrade = btn.dataset.grade;
+        renderTable();
+      });
+    });
+
+    fetch("./top-100-data.json")
+      .then(r => { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+      .then(data => {
+        const s = data.summary;
+        allRepos = data.repos || [];
+        document.getElementById("headline").textContent =
+          `State of MCP Security: ${s.any_risk_pct}% of Top ${s.total_audited} MCP Server Quickstarts Ship Default Risks`;
+        document.getElementById("statAnyRisk").textContent = `${s.any_risk_pct}%`;
+        document.getElementById("statUnpinned").textContent = `${s.unpinned_pct}%`;
+        document.getElementById("statPlaintext").textContent = `${s.plaintext_secret_pct}%`;
+        const df = (s.grades.D || 0) + (s.grades.F || 0);
+        document.getElementById("statGradeDF").textContent = `${df}/${s.total_audited}`;
+        document.getElementById("auditMeta").textContent =
+          `Last audited: ${s.generated_at} · Scope: Static analysis of default README setup snippets (not server source code). Reproducible via scripts/audit_top100_mcp.py.`;
+        renderTable();
+      })
+      .catch(() => {
+        document.getElementById("scoreTableBody").innerHTML =
+          `<tr><td colspan="6" style="color:var(--grade-d);">Could not load <code>top-100-data.json</code>. Serve via GitHub Pages or <code>python -m http.server -d docs 8080</code>.</td></tr>`;
+      });
+  </script>
+</body>
+</html>

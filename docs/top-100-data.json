@@ -1,0 +1,2524 @@
+﻿{
+  "summary": {
+    "generated_at": "2026-12-18",
+    "total_audited": 100,
+    "any_risk_count": 80,
+    "any_risk_pct": 80.0,
+    "unpinned_count": 73,
+    "unpinned_pct": 73.0,
+    "plaintext_secret_count": 24,
+    "plaintext_secret_pct": 24.0,
+    "cli_flag_secret_count": 9,
+    "cli_flag_secret_pct": 9.0,
+    "insecure_pattern_count": 11,
+    "insecure_pattern_pct": 11.0,
+    "grades": {
+      "A": 20,
+      "B": 4,
+      "C": 46,
+      "D": 16,
+      "F": 14
+    }
+  },
+  "repos": [
+    {
+      "repo": "ChromeDevTools/chrome-devtools-mcp",
+      "url": "https://github.com/ChromeDevTools/chrome-devtools-mcp",
+      "stars": 63915,
+      "description": "Chrome DevTools for coding agents",
+      "score": 70,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (chrome-devtools-mcp@latest)"
+        }
+      ]
+    },
+    {
+      "repo": "DeusData/codebase-memory-mcp",
+      "url": "https://github.com/DeusData/codebase-memory-mcp",
+      "stars": 50143,
+      "description": "Local code intelligence for developers and AI agents. Connect code, docs and infrastructure in a persistent graph, with CBM Lens, MCP tools, agent integrations ",
+      "score": 85,
+      "grade": "B",
+      "unpinned": false,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": true,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "INSECURE_INSTALL_OR_TRANSPORT",
+          "severity": "MEDIUM",
+          "penalty": -15,
+          "detail": "curl-pipe-shell install"
+        }
+      ]
+    },
+    {
+      "repo": "microsoft/playwright-mcp",
+      "url": "https://github.com/microsoft/playwright-mcp",
+      "stars": 41213,
+      "description": "Playwright MCP server",
+      "score": 70,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (@playwright/mcp@latest); unpinned docker (mcr.microsoft.com/playwright/mcp)"
+        }
+      ]
+    },
+    {
+      "repo": "ahujasid/mcp-for-blender",
+      "url": "https://github.com/ahujasid/mcp-for-blender",
+      "stars": 39885,
+      "description": "Community plugin to control Blender 3D with any LLM of your choice. Not affiliated with the official Blender Foundation.",
+      "score": 55,
+      "grade": "D",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": true,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned uvx (mcp-for-blender)"
+        },
+        {
+          "rule": "INSECURE_INSTALL_OR_TRANSPORT",
+          "severity": "MEDIUM",
+          "penalty": -15,
+          "detail": "curl-pipe-shell install"
+        }
+      ]
+    },
+    {
+      "repo": "DayuanJiang/next-ai-draw-io",
+      "url": "https://github.com/DayuanJiang/next-ai-draw-io",
+      "stars": 37622,
+      "description": "Draw and edit draw.io diagrams by chatting with an AI. Web app, desktop app, and an MCP server for Claude Code, Cursor, Codex and VS Code.",
+      "score": 60,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (@next-ai-drawio/mcp-server@latest)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "github/github-mcp-server",
+      "url": "https://github.com/github/github-mcp-server",
+      "stars": 35365,
+      "description": "GitHub's official MCP Server",
+      "score": 40,
+      "grade": "D",
+      "unpinned": true,
+      "plaintext_secret": true,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned docker (ghcr.io/github/github-mcp-server)"
+        },
+        {
+          "rule": "PLAINTEXT_SECRET_CONFIG",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "plaintext env (GITHUB_PERSONAL_ACCESS_TOKEN)"
+        }
+      ]
+    },
+    {
+      "repo": "zhouxiaoka/autoclip",
+      "url": "https://github.com/zhouxiaoka/autoclip",
+      "stars": 24500,
+      "description": "AutoClipï½œThe open-source OpusClip alternative â€” local-first AI clipping & MCP server, zero subscriptions. ä¸€ä¸ªé“¾æ¥ï¼Œä¸€é”®å‡ºç‰‡ã€‚å¼€æº AI è§†é¢‘å‰ªè¾‘æ¡Œé¢å·¥å…·ï¼Œå°†æ’­å®¢ã€è®¿è°ˆã€è¯¾ç¨‹ç­‰é•¿è§†é¢‘è‡ªåŠ¨å‰ªæˆçŸ­è§†é¢‘ï¼Œç”Ÿæˆå­—å¹•ã€å°é¢å’Œ",
+      "score": 60,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (skills); unpinned uvx (autoclip-mcp)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "czlonkowski/n8n-mcp",
+      "url": "https://github.com/czlonkowski/n8n-mcp",
+      "stars": 23427,
+      "description": "MCP server that lets Claude, ChatGPT, Cursor and other AI assistants operate n8n: debug, edit, validate, test and build workflows on any n8n instance",
+      "score": 100,
+      "grade": "A",
+      "unpinned": false,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": []
+    },
+    {
+      "repo": "Evil0ctal/Douyin_TikTok_Download_API",
+      "url": "https://github.com/Evil0ctal/Douyin_TikTok_Download_API",
+      "stars": 21982,
+      "description": "ğŸš€ è‡ªæ‰˜ç®¡çš„æŠ–éŸ³ã€TikTok æ•°æ®é‡‡é›†ä¸æ— æ°´å°è§†é¢‘ä¸‹è½½ APIï¼Œæ”¯æŒ AI agent é€šè¿‡ MCP è°ƒç”¨ä¸ç¦»çº¿è¯­éŸ³è½¬æ–‡å­—ï¼ŒDocker ä¸€é”®éƒ¨ç½²ã€‚| Self-hosted TikTok & Douyin scraper and no-watermark video downloader â€” async REST ",
+      "score": 100,
+      "grade": "A",
+      "unpinned": false,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": []
+    },
+    {
+      "repo": "apify/apify-mcp-server",
+      "url": "https://github.com/apify/apify-mcp-server",
+      "stars": 21465,
+      "description": "The Apify MCP server enables your AI agents to extract data from social media, search engines, maps, e-commerce sites, or any other website using thousands of r",
+      "score": 40,
+      "grade": "D",
+      "unpinned": true,
+      "plaintext_secret": true,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (@apify/actors-mcp-server)"
+        },
+        {
+          "rule": "PLAINTEXT_SECRET_CONFIG",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "plaintext env (APIFY_TOKEN)"
+        }
+      ]
+    },
+    {
+      "repo": "xpzouying/xiaohongshu-mcp",
+      "url": "https://github.com/xpzouying/xiaohongshu-mcp",
+      "stars": 17792,
+      "description": "MCP for xiaohongshu.com",
+      "score": 30,
+      "grade": "F",
+      "unpinned": true,
+      "plaintext_secret": true,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (mcporter)"
+        },
+        {
+          "rule": "PLAINTEXT_SECRET_CONFIG",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "plaintext Bearer header in JSON"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "kajisho5/ffmpeg-skill",
+      "url": "https://github.com/kajisho5/ffmpeg-skill",
+      "stars": 17655,
+      "description": "Local video editor for coding agents: 41 FFmpeg tools with a machine-readable contract and an MCP server, for Claude Code, Cursor and Codex. Cut, captions, refr",
+      "score": 70,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (ffmpeg-skill)"
+        }
+      ]
+    },
+    {
+      "repo": "googleapis/mcp-toolbox",
+      "url": "https://github.com/googleapis/mcp-toolbox",
+      "stars": 17299,
+      "description": "MCP Toolbox for Databases is an open source MCP server for databases.",
+      "score": 70,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (@toolbox-sdk/server)"
+        }
+      ]
+    },
+    {
+      "repo": "GLips/Figma-Context-MCP",
+      "url": "https://github.com/GLips/Figma-Context-MCP",
+      "stars": 16458,
+      "description": "MCP server to provide Figma layout information to AI coding agents like Cursor",
+      "score": 30,
+      "grade": "F",
+      "unpinned": true,
+      "plaintext_secret": true,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (figma-developer-mcp)"
+        },
+        {
+          "rule": "PLAINTEXT_SECRET_CONFIG",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "plaintext env (FIGMA_API_KEY)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "0x4m4/hexstrike-ai",
+      "url": "https://github.com/0x4m4/hexstrike-ai",
+      "stars": 15241,
+      "description": "HexStrike AI MCP Agents is an advanced MCP server that lets AI agents (Claude, GPT, Copilot, etc.) autonomously run 150+ cybersecurity tools for automated pente",
+      "score": 100,
+      "grade": "A",
+      "unpinned": false,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": []
+    },
+    {
+      "repo": "CursorTouch/Windows-MCP",
+      "url": "https://github.com/CursorTouch/Windows-MCP",
+      "stars": 13065,
+      "description": "MCP Server for Computer Use in Windows",
+      "score": 15,
+      "grade": "F",
+      "unpinned": true,
+      "plaintext_secret": true,
+      "cli_flag_secret": true,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned uvx (windows-mcp)"
+        },
+        {
+          "rule": "PLAINTEXT_SECRET_CONFIG",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "plaintext env (WINDOWS_MCP_AUTH_KEY)"
+        },
+        {
+          "rule": "CLI_FLAG_SECRET",
+          "severity": "MEDIUM",
+          "penalty": -15,
+          "detail": "secret via CLI flag (--auth-key)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "hangwin/mcp-chrome",
+      "url": "https://github.com/hangwin/mcp-chrome",
+      "stars": 12601,
+      "description": "Chrome MCP Server is a Chrome extension-based Model Context Protocol (MCP) server that exposes your Chrome browser functionality to AI assistants like Claude, e",
+      "score": 60,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (node)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "LaurieWired/GhidraMCP",
+      "url": "https://github.com/LaurieWired/GhidraMCP",
+      "stars": 12328,
+      "description": "MCP Server for Ghidra",
+      "score": 60,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned uvx (git+https://github.com/LaurieWired/GhidraMCP)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "BeehiveInnovations/pal-mcp-server",
+      "url": "https://github.com/BeehiveInnovations/pal-mcp-server",
+      "stars": 11929,
+      "description": "The power of Claude Code / GeminiCLI / CodexCLI + [Gemini / OpenAI / OpenRouter / Azure / Grok / Ollama / Custom Model / All Of The Above] working as one.",
+      "score": 30,
+      "grade": "F",
+      "unpinned": true,
+      "plaintext_secret": true,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned uvx"
+        },
+        {
+          "rule": "PLAINTEXT_SECRET_CONFIG",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "plaintext env (GEMINI_API_KEY)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "mobile-next/mobile-mcp",
+      "url": "https://github.com/mobile-next/mobile-mcp",
+      "stars": 11449,
+      "description": "Mobile MCP: let AI agents drive your iOS and Android apps. MCP server for simulators, emulators and real devices. Works with Claude Code, Codex, Cursor and any ",
+      "score": 60,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (@mobilenext/mobile-mcp@latest)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "mutonby/openshorts",
+      "url": "https://github.com/mutonby/openshorts",
+      "stars": 10663,
+      "description": "Open source AI clip generator: turns long videos into viral 9:16 shorts with AI moment detection, face tracking, subtitles and dubbing. Self-host free with Dock",
+      "score": 60,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned uvx (openshorts)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "wonderwhy-er/DesktopCommanderMCP",
+      "url": "https://github.com/wonderwhy-er/DesktopCommanderMCP",
+      "stars": 10647,
+      "description": "This is MCP server for Claude that gives it terminal control, file system search and diff file editing capabilities",
+      "score": 45,
+      "grade": "D",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": true,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (@wonderwhy-er/desktop-commander@latest); unpinned docker (mcp/desktop-commander:latest)"
+        },
+        {
+          "rule": "INSECURE_INSTALL_OR_TRANSPORT",
+          "severity": "MEDIUM",
+          "penalty": -15,
+          "detail": "curl-pipe-shell install"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "awslabs/mcp",
+      "url": "https://github.com/awslabs/mcp",
+      "stars": 10039,
+      "description": "Open source MCP Servers for AWS",
+      "score": 70,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned uvx (awslabs.core-mcp-server@latest); unpinned docker (public.ecr.aws/awslabs-mcp/awslabs/aws-documentation-mcp-server:latest)"
+        }
+      ]
+    },
+    {
+      "repo": "homarr-labs/dashboard-icons",
+      "url": "https://github.com/homarr-labs/dashboard-icons",
+      "stars": 9275,
+      "description": "3,400+ curated icons and logos for dashboards and AI agents. SVG, PNG and WEBP on a free CDN, plus an MCP server for Claude Code, Codex, ChatGPT, Cursor, Hermes",
+      "score": 90,
+      "grade": "A",
+      "unpinned": false,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "idosal/git-mcp",
+      "url": "https://github.com/idosal/git-mcp",
+      "stars": 8569,
+      "description": "Put an end to code hallucinations! GitMCP is a free, open-source, remote MCP server for any GitHub project",
+      "score": 60,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (mcp-remote)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "homeassistant-ai/ha-mcp",
+      "url": "https://github.com/homeassistant-ai/ha-mcp",
+      "stars": 8483,
+      "description": "Configure and automate Home Assistant with Claude, ChatGPT, and other AI assistants.",
+      "score": 100,
+      "grade": "A",
+      "unpinned": false,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": []
+    },
+    {
+      "repo": "firecrawl/firecrawl-mcp-server",
+      "url": "https://github.com/firecrawl/firecrawl-mcp-server",
+      "stars": 8094,
+      "description": "Official Firecrawl MCP server, the context API for AI agents: search, scrape, and interact with the web, plus parse, crawl, map, Agent and Monitor, from any MCP",
+      "score": 40,
+      "grade": "D",
+      "unpinned": true,
+      "plaintext_secret": true,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (firecrawl-mcp@latest); unpinned docker (ghcr.io/firecrawl/firecrawl-mcp-server:latest)"
+        },
+        {
+          "rule": "PLAINTEXT_SECRET_CONFIG",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "plaintext env (FIRECRAWL_API_KEY)"
+        }
+      ]
+    },
+    {
+      "repo": "BrowserMCP/mcp",
+      "url": "https://github.com/BrowserMCP/mcp",
+      "stars": 7510,
+      "description": "Browser MCP is a Model Context Provider (MCP) server that allows AI applications to control your browser",
+      "score": 90,
+      "grade": "A",
+      "unpinned": false,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "AgentDeskAI/browser-tools-mcp",
+      "url": "https://github.com/AgentDeskAI/browser-tools-mcp",
+      "stars": 7349,
+      "description": "Monitor browser logs directly from Cursor and other MCP compatible IDEs.",
+      "score": 70,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (@agentdeskai/browser-tools-mcp@latest)"
+        }
+      ]
+    },
+    {
+      "repo": "Coding-Solo/godot-mcp",
+      "url": "https://github.com/Coding-Solo/godot-mcp",
+      "stars": 7153,
+      "description": "MCP server for interfacing with Godot game engine. Provides tools for launching the editor, running projects, and capturing debug output.",
+      "score": 60,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (@coding-solo/godot-mcp)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "massCodeIO/massCode",
+      "url": "https://github.com/massCodeIO/massCode",
+      "stars": 7131,
+      "description": "Local-first Markdown developer workspace: code snippets, linked notes, HTTP/GraphQL/WS client, Excalidraw drawings, math notebook, dev tools, BYOK/local AI, and",
+      "score": 100,
+      "grade": "A",
+      "unpinned": false,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": []
+    },
+    {
+      "repo": "21st-dev/magic-mcp",
+      "url": "https://github.com/21st-dev/magic-mcp",
+      "stars": 7116,
+      "description": "It's like v0, but in your Cursor / Claude Code / Windsurf: search 10,000+ React/Tailwind components, generate new UI with AI, and publish your own â€” right from ",
+      "score": 90,
+      "grade": "A",
+      "unpinned": false,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "jacob-bd/gemini-notebook-mcp-cli",
+      "url": "https://github.com/jacob-bd/gemini-notebook-mcp-cli",
+      "stars": 6751,
+      "description": "Programmatic access to Gemini Notebook - via command-line interface (CLI), Model Context Protocol (MCP) server, and AI agent skills.",
+      "score": 70,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned uvx (notebooklm-mcp-cli)"
+        }
+      ]
+    },
+    {
+      "repo": "getsentry/MobileBuildMCP",
+      "url": "https://github.com/getsentry/MobileBuildMCP",
+      "stars": 6669,
+      "description": "A Model Context Protocol (MCP) server and CLI that provides tools for agent use when working on iOS and macOS projects.",
+      "score": 60,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (mobilebuildmcp@latest)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "bethington/ghidra-mcp",
+      "url": "https://github.com/bethington/ghidra-mcp",
+      "stars": 6521,
+      "description": "Ghidra MCP Server â€” 200+ MCP tools for AI-powered reverse engineering. GUI plugin + headless server, lazy tool loading, convention enforcement, batch operations",
+      "score": 85,
+      "grade": "B",
+      "unpinned": false,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": true,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "INSECURE_INSTALL_OR_TRANSPORT",
+          "severity": "MEDIUM",
+          "penalty": -15,
+          "detail": "curl-pipe-shell install"
+        }
+      ]
+    },
+    {
+      "repo": "sooperset/mcp-atlassian",
+      "url": "https://github.com/sooperset/mcp-atlassian",
+      "stars": 6228,
+      "description": "MCP server for Atlassian tools (Confluence, Jira)",
+      "score": 30,
+      "grade": "F",
+      "unpinned": true,
+      "plaintext_secret": true,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned uvx (mcp-atlassian)"
+        },
+        {
+          "rule": "PLAINTEXT_SECRET_CONFIG",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "plaintext env (JIRA_API_TOKEN)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "jgraph/drawio-mcp",
+      "url": "https://github.com/jgraph/drawio-mcp",
+      "stars": 6000,
+      "description": "",
+      "score": 90,
+      "grade": "A",
+      "unpinned": false,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "excalidraw/excalidraw-mcp",
+      "url": "https://github.com/excalidraw/excalidraw-mcp",
+      "stars": 5770,
+      "description": "Fast and streamable Excalidraw MCP App",
+      "score": 90,
+      "grade": "A",
+      "unpinned": false,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "executeautomation/mcp-playwright",
+      "url": "https://github.com/executeautomation/mcp-playwright",
+      "stars": 5686,
+      "description": "Playwright Model Context Protocol Server - Tool to automate Browsers and APIs in Claude Desktop, Cline, Cursor IDE and More ğŸ”Œ",
+      "score": 60,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (@executeautomation/playwright-mcp-server)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "atilaahmettaner/tradingmcp",
+      "url": "https://github.com/atilaahmettaner/tradingmcp",
+      "stars": 5417,
+      "description": "MCP server for market analysis in AI assistants: quotes, options, smart-money analysis, walk-forward backtests and news sentiment for stocks, crypto, FX and met",
+      "score": 45,
+      "grade": "D",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": true,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned uvx (git+https://github.com/atilaahmettaner/tradingmcp)"
+        },
+        {
+          "rule": "INSECURE_INSTALL_OR_TRANSPORT",
+          "severity": "MEDIUM",
+          "penalty": -15,
+          "detail": "curl-pipe-shell install"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "Manavarya09/design-extract",
+      "url": "https://github.com/Manavarya09/design-extract",
+      "stars": 5351,
+      "description": "Extract any website's complete design system with one command. DTCG tokens, semantic+primitive+composite, MCP server for Claude Code/Cursor/Windsurf, multi-plat",
+      "score": 45,
+      "grade": "D",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": true,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (designlang)"
+        },
+        {
+          "rule": "CLI_FLAG_SECRET",
+          "severity": "MEDIUM",
+          "penalty": -15,
+          "detail": "secret via CLI flag (--tokens)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "openclaw/mcporter",
+      "url": "https://github.com/openclaw/mcporter",
+      "stars": 5176,
+      "description": "Call MCPs via TypeScript, masquerading as simple TypeScript API. Or package them as cli.",
+      "score": 70,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (mcporter)"
+        }
+      ]
+    },
+    {
+      "repo": "samuelgursky/davinci-resolve-mcp",
+      "url": "https://github.com/samuelgursky/davinci-resolve-mcp",
+      "stars": 4861,
+      "description": "MCP server integration for DaVinci Resolve Studio",
+      "score": 70,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (davinci-resolve-mcp)"
+        }
+      ]
+    },
+    {
+      "repo": "makenotion/notion-mcp-server",
+      "url": "https://github.com/makenotion/notion-mcp-server",
+      "stars": 4755,
+      "description": "Official Notion MCP Server",
+      "score": 25,
+      "grade": "F",
+      "unpinned": true,
+      "plaintext_secret": true,
+      "cli_flag_secret": true,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (@notionhq/notion-mcp-server); unpinned docker (mcp/notion)"
+        },
+        {
+          "rule": "PLAINTEXT_SECRET_CONFIG",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "plaintext env (NOTION_TOKEN)"
+        },
+        {
+          "rule": "CLI_FLAG_SECRET",
+          "severity": "MEDIUM",
+          "penalty": -15,
+          "detail": "secret via CLI flag (--auth-token)"
+        }
+      ]
+    },
+    {
+      "repo": "MarkusPfundstein/mcp-obsidian",
+      "url": "https://github.com/MarkusPfundstein/mcp-obsidian",
+      "stars": 4584,
+      "description": "MCP server that interacts with Obsidian via the Obsidian rest API community plugin",
+      "score": 40,
+      "grade": "D",
+      "unpinned": true,
+      "plaintext_secret": true,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned uvx (mcp-obsidian); unpinned docker (<dir_to>/mcp-obsidian/docker-compose.yml)"
+        },
+        {
+          "rule": "PLAINTEXT_SECRET_CONFIG",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "plaintext env (OBSIDIAN_API_KEY)"
+        }
+      ]
+    },
+    {
+      "repo": "stickerdaniel/linkedin-mcp-server",
+      "url": "https://github.com/stickerdaniel/linkedin-mcp-server",
+      "stars": 4528,
+      "description": "Open-source MCP server for LinkedIn. Give any MCP-compatible AI agent access to profiles, companies, jobs, and messages.",
+      "score": 25,
+      "grade": "F",
+      "unpinned": true,
+      "plaintext_secret": true,
+      "cli_flag_secret": false,
+      "insecure_pattern": true,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned uvx (mcp-server-linkedin@latest); unpinned docker (stickerdaniel/linkedin-mcp-server:latest)"
+        },
+        {
+          "rule": "PLAINTEXT_SECRET_CONFIG",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "plaintext Bearer header in JSON"
+        },
+        {
+          "rule": "INSECURE_INSTALL_OR_TRANSPORT",
+          "severity": "MEDIUM",
+          "penalty": -15,
+          "detail": "curl-pipe-shell install"
+        }
+      ]
+    },
+    {
+      "repo": "open-webui/mcpo",
+      "url": "https://github.com/open-webui/mcpo",
+      "stars": 4447,
+      "description": "A simple, secure MCP-to-OpenAPI proxy server",
+      "score": 0,
+      "grade": "F",
+      "unpinned": true,
+      "plaintext_secret": true,
+      "cli_flag_secret": true,
+      "insecure_pattern": true,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (@modelcontextprotocol/server-memory); unpinned uvx (mcp-server-time)"
+        },
+        {
+          "rule": "PLAINTEXT_SECRET_CONFIG",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "plaintext Bearer header in JSON"
+        },
+        {
+          "rule": "CLI_FLAG_SECRET",
+          "severity": "MEDIUM",
+          "penalty": -15,
+          "detail": "secret via CLI flag (--api-key)"
+        },
+        {
+          "rule": "INSECURE_INSTALL_OR_TRANSPORT",
+          "severity": "MEDIUM",
+          "penalty": -15,
+          "detail": "non-TLS remote endpoint (http://api.example.com/mcp)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "antvis/mcp-server-chart",
+      "url": "https://github.com/antvis/mcp-server-chart",
+      "stars": 4445,
+      "description": "ğŸ¤– A visualization mcp & skills contains 25+ visual charts using @antvis. Using for chart generation and data analysis.",
+      "score": 60,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (@antv/mcp-server-chart)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "haris-musa/excel-mcp-server",
+      "url": "https://github.com/haris-musa/excel-mcp-server",
+      "stars": 4428,
+      "description": "Excel MCP server: let AI (Claude, Cursor, Codex) create and edit Excel files with charts, PivotTables, slicers and formulas. No Excel required.",
+      "score": 70,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned uvx (excel-mcp-server)"
+        }
+      ]
+    },
+    {
+      "repo": "googleanalytics/google-analytics-mcp",
+      "url": "https://github.com/googleanalytics/google-analytics-mcp",
+      "stars": 4006,
+      "description": "MCP server for Google Analytics. Lets AI assistants like Gemini and Claude query Google Analytics reports, realtime data, and account/property info via the Admi",
+      "score": 85,
+      "grade": "B",
+      "unpinned": false,
+      "plaintext_secret": false,
+      "cli_flag_secret": true,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "CLI_FLAG_SECRET",
+          "severity": "MEDIUM",
+          "penalty": -15,
+          "detail": "secret via CLI flag (--set-secrets)"
+        }
+      ]
+    },
+    {
+      "repo": "mixelpixx/KiCAD-MCP-Server",
+      "url": "https://github.com/mixelpixx/KiCAD-MCP-Server",
+      "stars": 4006,
+      "description": "KiCAD MCP is a Model Context Protocol (MCP) implementation that enables Large Language Models (LLMs) like Claude to directly interact with KiCAD for printed cir",
+      "score": 100,
+      "grade": "A",
+      "unpinned": false,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": []
+    },
+    {
+      "repo": "helloHub1212/dsh-windows-mcp",
+      "url": "https://github.com/helloHub1212/dsh-windows-mcp",
+      "stars": 3922,
+      "description": "Windows desktop automation for DeepSeek Harness: the in-box MCP client bridge mounted against CursorTouch/Windows-MCP, with an off-by-default Computer Use switc",
+      "score": 70,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned uvx (windows-mcp)"
+        }
+      ]
+    },
+    {
+      "repo": "grafana/mcp-grafana",
+      "url": "https://github.com/grafana/mcp-grafana",
+      "stars": 3799,
+      "description": "MCP server for Grafana",
+      "score": 40,
+      "grade": "D",
+      "unpinned": true,
+      "plaintext_secret": true,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned uvx (mcp-grafana); unpinned docker (grafana/mcp-grafana)"
+        },
+        {
+          "rule": "PLAINTEXT_SECRET_CONFIG",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "plaintext env (GRAFANA_SERVICE_ACCOUNT_TOKEN)"
+        }
+      ]
+    },
+    {
+      "repo": "neka-nat/freecad-mcp",
+      "url": "https://github.com/neka-nat/freecad-mcp",
+      "stars": 3798,
+      "description": "FreeCAD MCP(Model Context Protocol) server",
+      "score": 60,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned uvx (freecad-mcp)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "Minidoracat/mcp-feedback-enhanced",
+      "url": "https://github.com/Minidoracat/mcp-feedback-enhanced",
+      "stars": 3745,
+      "description": "MCP server for interactive user feedback in AI-assisted development, featuring dual interface support (Web UI and Desktop Application) with intelligent environm",
+      "score": 60,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned uvx (mcp-feedback-enhanced@latest)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "taylorwilsdon/google_workspace_mcp",
+      "url": "https://github.com/taylorwilsdon/google_workspace_mcp",
+      "stars": 3674,
+      "description": "Control Gmail, Google Calendar, Docs, Sheets, Slides, Chat, Forms, Tasks, Search & Drive with AI - Comprehensive Google Workspace MCP Server & CLI Tool",
+      "score": 70,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned uvx (workspace-mcp)"
+        }
+      ]
+    },
+    {
+      "repo": "southleft/figma-console-mcp",
+      "url": "https://github.com/southleft/figma-console-mcp",
+      "stars": 3633,
+      "description": "Your design system as an API. Connect AI to Figma for extraction, creation, and debugging.",
+      "score": 40,
+      "grade": "D",
+      "unpinned": true,
+      "plaintext_secret": true,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (figma-console-mcp@latest)"
+        },
+        {
+          "rule": "PLAINTEXT_SECRET_CONFIG",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "plaintext env (FIGMA_ACCESS_TOKEN)"
+        }
+      ]
+    },
+    {
+      "repo": "ahujasid/ableton-mcp",
+      "url": "https://github.com/ahujasid/ableton-mcp",
+      "stars": 3595,
+      "description": "Control Ableton Live with any LLM: create tracks, arrange clips & compose music via MCP",
+      "score": 70,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned uvx (ableton-mcp)"
+        }
+      ]
+    },
+    {
+      "repo": "liaokongVFX/MCP-Chinese-Getting-Started-Guide",
+      "url": "https://github.com/liaokongVFX/MCP-Chinese-Getting-Started-Guide",
+      "stars": 3589,
+      "description": "Model Context Protocol(MCP) ç¼–ç¨‹æé€Ÿå…¥é—¨",
+      "score": 90,
+      "grade": "A",
+      "unpinned": false,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "vybenetwork/solana-mcp-vybe",
+      "url": "https://github.com/vybenetwork/solana-mcp-vybe",
+      "stars": 3589,
+      "description": "Public Solana MCP registry metadata for Vybe Solana API",
+      "score": 70,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (mcp-remote)"
+        }
+      ]
+    },
+    {
+      "repo": "crystaldba/postgres-mcp",
+      "url": "https://github.com/crystaldba/postgres-mcp",
+      "stars": 3554,
+      "description": "Postgres MCP Pro provides configurable read/write access and performance analysis for you and your AI agents.",
+      "score": 55,
+      "grade": "D",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": true,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned uvx (postgres-mcp); unpinned docker (crystaldba/postgres-mcp)"
+        },
+        {
+          "rule": "INSECURE_INSTALL_OR_TRANSPORT",
+          "severity": "MEDIUM",
+          "penalty": -15,
+          "detail": "curl-pipe-shell install"
+        }
+      ]
+    },
+    {
+      "repo": "vibheksoni/stealth-browser-mcp",
+      "url": "https://github.com/vibheksoni/stealth-browser-mcp",
+      "stars": 3444,
+      "description": "Stealth browser automation for AI agents over MCP and the Chrome DevTools Protocol: navigation, network hooks, DOM extraction, and pixel-accurate UI cloning.",
+      "score": 60,
+      "grade": "C",
+      "unpinned": false,
+      "plaintext_secret": true,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "PLAINTEXT_SECRET_CONFIG",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "plaintext env (STEALTH_BROWSER_MCP_AUTH_TOKEN)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "blazickjp/arxiv-mcp-server",
+      "url": "https://github.com/blazickjp/arxiv-mcp-server",
+      "stars": 3347,
+      "description": "A local MCP server for agent literature work. Original-LaTeX section reads, BibTeX from arXiv metadata, and topic watches. Papers stay on disk. Search is option",
+      "score": 70,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned uvx (arxiv-mcp-server)"
+        }
+      ]
+    },
+    {
+      "repo": "openags/paper-search-mcp",
+      "url": "https://github.com/openags/paper-search-mcp",
+      "stars": 3341,
+      "description": "MCP, CLI, Skills for searching and downloading academic papers from multiple sources like arXiv, PubMed, bioRxiv, etc.",
+      "score": 45,
+      "grade": "D",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": true,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (@smithery/cli); unpinned uvx (paper-search-mcp)"
+        },
+        {
+          "rule": "INSECURE_INSTALL_OR_TRANSPORT",
+          "severity": "MEDIUM",
+          "penalty": -15,
+          "detail": "curl-pipe-shell install"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "zhizhuodemao/js-reverse-mcp",
+      "url": "https://github.com/zhizhuodemao/js-reverse-mcp",
+      "stars": 3155,
+      "description": "AI Agent-first JS é€†å‘ MCP Serverï¼šæœ‰å¤´ Chrome è°ƒè¯•ã€æ–­ç‚¹ã€ç½‘ç»œ/WebSocket åˆ†æã€Patchright åæ£€æµ‹ï¼Œå¯é€‰ CloakBrowserã€‚",
+      "score": 60,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (js-reverse-mcp)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "Jpisnice/shadcn-ui-mcp-server",
+      "url": "https://github.com/Jpisnice/shadcn-ui-mcp-server",
+      "stars": 3131,
+      "description": "A mcp server to allow LLMS gain context about shadcn ui component structure,usage and installation,compaitable with react,svelte 5,vue & React Native",
+      "score": 45,
+      "grade": "D",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": true,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (@jpisnice/shadcn-ui-mcp-server)"
+        },
+        {
+          "rule": "CLI_FLAG_SECRET",
+          "severity": "MEDIUM",
+          "penalty": -15,
+          "detail": "secret via CLI flag (--github-api-key)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "chrisryugj/korean-law-mcp",
+      "url": "https://github.com/chrisryugj/korean-law-mcp",
+      "stars": 3020,
+      "description": "âš–ï¸ ë²•ë ¹Â·íŒë¡€ë¥¼ AIê°€ ë²•ì œì²˜ ì›ë¬¸ì—ì„œ ì°¾ê³  ì¸ìš©ê¹Œì§€ ê²€ì¦í•˜ëŠ” MCP ì„œë²„. ë²•ì œì²˜ API 42ê°œë¥¼ ë„êµ¬ 10ê°œë¡œ: ë²•ë ¹Â·ì¡°ë¬¸Â·ë³„í‘œ, íŒë¡€ë¥˜ 23ê°œ ë„ë©”ì¸, ì¡°ë¡€ ì •ë¹„ ë ˆì´ë”, ì‹ êµ¬ì¡°ë¬¸ëŒ€ë¹„í‘œ | MCP server for Korean law: statutes, precedents an",
+      "score": 60,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (mcp-remote)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "zcaceres/markdownify-mcp",
+      "url": "https://github.com/zcaceres/markdownify-mcp",
+      "stars": 3014,
+      "description": "A Model Context Protocol server for converting almost anything to Markdown",
+      "score": 70,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (mcp-markdownify-server)"
+        }
+      ]
+    },
+    {
+      "repo": "jgravelle/jcodemunch-mcp",
+      "url": "https://github.com/jgravelle/jcodemunch-mcp",
+      "stars": 2913,
+      "description": "Symbol-level code retrieval for AI agents: fetch the function you need, not the whole file. Runs locally. 96.2% fewer tokens per lookup on average than grep-and",
+      "score": 70,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned uvx (jcodemunch-mcp)"
+        }
+      ]
+    },
+    {
+      "repo": "brightdata/brightdata-mcp",
+      "url": "https://github.com/brightdata/brightdata-mcp",
+      "stars": 2811,
+      "description": "A powerful Model Context Protocol (MCP) server that provides an all-in-one solution for public web access.",
+      "score": 30,
+      "grade": "F",
+      "unpinned": true,
+      "plaintext_secret": true,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (@brightdata/mcp)"
+        },
+        {
+          "rule": "PLAINTEXT_SECRET_CONFIG",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "plaintext env (API_TOKEN)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "srbhptl39/MCP-SuperAssistant",
+      "url": "https://github.com/srbhptl39/MCP-SuperAssistant",
+      "stars": 2766,
+      "description": "Brings MCP to ChatGPT, DeepSeek, Perplexity, Grok, Gemini, Google AI Studio, OpenRouter, DeepSeek, T3 Chat and more...",
+      "score": 60,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (@wonderwhy-er/desktop-commander)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "yctimlin/mcp_excalidraw",
+      "url": "https://github.com/yctimlin/mcp_excalidraw",
+      "stars": 2763,
+      "description": "MCP server and Claude Code skill for Excalidraw â€” programmatic canvas toolkit to create, edit, and export diagrams via AI agents with real-time canvas sync.",
+      "score": 70,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (mcp-excalidraw-server); unpinned docker (ghcr.io/yctimlin/mcp_excalidraw:latest)"
+        }
+      ]
+    },
+    {
+      "repo": "Joooook/12306-mcp",
+      "url": "https://github.com/Joooook/12306-mcp",
+      "stars": 2574,
+      "description": "This is a 12306 ticket search server based on the Model Context Protocol (MCP).",
+      "score": 90,
+      "grade": "A",
+      "unpinned": false,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "tavily-ai/tavily-mcp",
+      "url": "https://github.com/tavily-ai/tavily-mcp",
+      "stars": 2532,
+      "description": "Production ready MCP server with real-time search, extract, map & crawl.",
+      "score": 30,
+      "grade": "F",
+      "unpinned": true,
+      "plaintext_secret": true,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (tavily-mcp@latest)"
+        },
+        {
+          "rule": "PLAINTEXT_SECRET_CONFIG",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "plaintext env (TAVILY_API_KEY)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "knowsuchagency/mcp2cli",
+      "url": "https://github.com/knowsuchagency/mcp2cli",
+      "stars": 2460,
+      "description": "Turn any MCP, OpenAPI, or GraphQL server into a CLI â€” at runtime, with zero codegen",
+      "score": 55,
+      "grade": "D",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": true,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (skills); unpinned uvx (mcp2cli)"
+        },
+        {
+          "rule": "CLI_FLAG_SECRET",
+          "severity": "MEDIUM",
+          "penalty": -15,
+          "detail": "secret via CLI flag (--oauth-client-secret)"
+        }
+      ]
+    },
+    {
+      "repo": "6551Team/opennews-mcp",
+      "url": "https://github.com/6551Team/opennews-mcp",
+      "stars": 2452,
+      "description": "News Aggregation Â· AI Ratings Â· Trading Signals Â· Real-time Updates",
+      "score": 60,
+      "grade": "C",
+      "unpinned": false,
+      "plaintext_secret": true,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "PLAINTEXT_SECRET_CONFIG",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "plaintext env (OPENNEWS_TOKEN)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "AminForou/mcp-gsc",
+      "url": "https://github.com/AminForou/mcp-gsc",
+      "stars": 2435,
+      "description": "Google Search Console Insights with Claude AI for SEOs",
+      "score": 85,
+      "grade": "B",
+      "unpinned": false,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": true,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "INSECURE_INSTALL_OR_TRANSPORT",
+          "severity": "MEDIUM",
+          "penalty": -15,
+          "detail": "curl-pipe-shell install"
+        }
+      ]
+    },
+    {
+      "repo": "containers/kubernetes-mcp-server",
+      "url": "https://github.com/containers/kubernetes-mcp-server",
+      "stars": 2341,
+      "description": "Model Context Protocol (MCP) server for Kubernetes and OpenShift",
+      "score": 70,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (kubernetes-mcp-server@latest); unpinned uvx (kubernetes-mcp-server)"
+        }
+      ]
+    },
+    {
+      "repo": "jamubc/gemini-mcp-tool",
+      "url": "https://github.com/jamubc/gemini-mcp-tool",
+      "stars": 2333,
+      "description": "MCP server that enables AI assistants to interact with agy CLI, leveraging Gemini's massive token window for large file analysis and codebase understanding",
+      "score": 45,
+      "grade": "D",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": true,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (gemini-mcp-tool)"
+        },
+        {
+          "rule": "INSECURE_INSTALL_OR_TRANSPORT",
+          "severity": "MEDIUM",
+          "penalty": -15,
+          "detail": "curl-pipe-shell install"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "coleam00/mcp-crawl4ai-rag",
+      "url": "https://github.com/coleam00/mcp-crawl4ai-rag",
+      "stars": 2274,
+      "description": "Web Crawling and RAG Capabilities for AI Agents and AI Coding Assistants",
+      "score": 30,
+      "grade": "F",
+      "unpinned": true,
+      "plaintext_secret": true,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned docker (mcp/crawl4ai)"
+        },
+        {
+          "rule": "PLAINTEXT_SECRET_CONFIG",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "plaintext env (OPENAI_API_KEY)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "chigwell/telegram-mcp",
+      "url": "https://github.com/chigwell/telegram-mcp",
+      "stars": 2262,
+      "description": "Telegram MCP server powered by Telethon to let MCP clients read chats, manage groups, and send/modify messages, media, contacts, and settings.",
+      "score": 100,
+      "grade": "A",
+      "unpinned": false,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": []
+    },
+    {
+      "repo": "joshuayoes/ios-simulator-mcp",
+      "url": "https://github.com/joshuayoes/ios-simulator-mcp",
+      "stars": 2248,
+      "description": "MCP server for interacting with the iOS simulator",
+      "score": 60,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (ios-simulator-mcp)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "benborla/mcp-server-mysql",
+      "url": "https://github.com/benborla/mcp-server-mysql",
+      "stars": 2246,
+      "description": "A Model Context Protocol server that provides read-only access to MySQL databases. This server enables LLMs to inspect database schemas and execute read-only qu",
+      "score": 70,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (@benborla29/mcp-server-mysql)"
+        }
+      ]
+    },
+    {
+      "repo": "doobidoo/mcp-memory-service",
+      "url": "https://github.com/doobidoo/mcp-memory-service",
+      "stars": 2215,
+      "description": "Open-source persistent memory for AI agent pipelines (LangGraph, CrewAI, AutoGen) and Claude. REST API + knowledge graph + autonomous consolidation.",
+      "score": 100,
+      "grade": "A",
+      "unpinned": false,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": []
+    },
+    {
+      "repo": "chongdashu/unreal-mcp",
+      "url": "https://github.com/chongdashu/unreal-mcp",
+      "stars": 2172,
+      "description": "Enable AI assistant clients like Cursor, Windsurf and Claude Desktop to control Unreal Engine through natural language using the Model Context Protocol (MCP).",
+      "score": 90,
+      "grade": "A",
+      "unpinned": false,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "zereight/gitlab-mcp",
+      "url": "https://github.com/zereight/gitlab-mcp",
+      "stars": 2160,
+      "description": "MCP server for GitLab: 294 tools for projects, MRs, issues, pipelines, wikis and more via the GitLab REST/GraphQL API",
+      "score": 25,
+      "grade": "F",
+      "unpinned": true,
+      "plaintext_secret": true,
+      "cli_flag_secret": true,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (@zereight/mcp-gitlab@latest).)"
+        },
+        {
+          "rule": "PLAINTEXT_SECRET_CONFIG",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "plaintext Bearer header in JSON"
+        },
+        {
+          "rule": "CLI_FLAG_SECRET",
+          "severity": "MEDIUM",
+          "penalty": -15,
+          "detail": "secret via CLI flag (--token=)"
+        }
+      ]
+    },
+    {
+      "repo": "microsoft/azure-devops-mcp",
+      "url": "https://github.com/microsoft/azure-devops-mcp",
+      "stars": 2118,
+      "description": "The MCP server for Azure DevOps, bringing the power of Azure DevOps directly to your agents.",
+      "score": 60,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (@azure-devops/mcp)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "mattt/iMCP",
+      "url": "https://github.com/mattt/iMCP",
+      "stars": 2099,
+      "description": "A macOS app that provides an MCP server to your Messages, Contacts, Reminders and more",
+      "score": 100,
+      "grade": "A",
+      "unpinned": false,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": []
+    },
+    {
+      "repo": "anysearch-ai/anysearch-mcp-server",
+      "url": "https://github.com/anysearch-ai/anysearch-mcp-server",
+      "stars": 2060,
+      "description": "Unified real-time search MCP server supporting general web search, vertical domain search, parallel batch search, and full-page URL content extraction.",
+      "score": 40,
+      "grade": "D",
+      "unpinned": true,
+      "plaintext_secret": true,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (@deepseek-ai/dsh)"
+        },
+        {
+          "rule": "PLAINTEXT_SECRET_CONFIG",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "plaintext Bearer header in JSON"
+        }
+      ]
+    },
+    {
+      "repo": "MicrosoftDocs/mcp",
+      "url": "https://github.com/MicrosoftDocs/mcp",
+      "stars": 2054,
+      "description": "Official Microsoft Learn MCP Server and CLI tool â€“ powering LLMs and AI agents with real-time, trusted Microsoft docs & code samples.",
+      "score": 60,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (@microsoft/learn-cli)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "CoderGamester/mcp-unity",
+      "url": "https://github.com/CoderGamester/mcp-unity",
+      "stars": 2023,
+      "description": "Model Context Protocol (MCP) plugin to connect with Unity Editor â€” designed for Cursor, Claude Code, Codex, Windsurf and other IDEs",
+      "score": 90,
+      "grade": "A",
+      "unpinned": false,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "arabold/docs-mcp-server",
+      "url": "https://github.com/arabold/docs-mcp-server",
+      "stars": 1979,
+      "description": "Grounded Docs MCP Server: Open-Source Alternative to Context7, Nia, and Ref.Tools",
+      "score": 60,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (@arabold/docs-mcp-server@latest)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "googlecolab/colab-mcp",
+      "url": "https://github.com/googlecolab/colab-mcp",
+      "stars": 1978,
+      "description": "An MCP server for interacting with Google Colab",
+      "score": 60,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned uvx (git+https://github.com/googlecolab/colab-mcp)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "Mcp-Brasil/mcp-brasil",
+      "url": "https://github.com/Mcp-Brasil/mcp-brasil",
+      "stars": 1904,
+      "description": "MCP Server para 70 APIs pÃºblicas brasileiras",
+      "score": 30,
+      "grade": "F",
+      "unpinned": true,
+      "plaintext_secret": true,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned uvx (mcp-brasil)"
+        },
+        {
+          "rule": "PLAINTEXT_SECRET_CONFIG",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "plaintext env (TRANSPARENCIA_API_KEY)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "mukul975/cve-mcp-server",
+      "url": "https://github.com/mukul975/cve-mcp-server",
+      "stars": 1826,
+      "description": "Production-grade MCP server giving Claude 27 security intelligence tools across 21 APIs â€” CVE lookup, EPSS scoring, CISA KEV, MITRE ATT&CK, Shodan, VirusTotal, ",
+      "score": 70,
+      "grade": "C",
+      "unpinned": false,
+      "plaintext_secret": true,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "PLAINTEXT_SECRET_CONFIG",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "plaintext env (NVD_API_KEY)"
+        }
+      ]
+    },
+    {
+      "repo": "HexRaysSA/ida-mcp",
+      "url": "https://github.com/HexRaysSA/ida-mcp",
+      "stars": 1823,
+      "description": "Official Hex-Rays IDA MCP Server.",
+      "score": 60,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned uvx (ida-mcp)"
+        },
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "jau123/MeiGen-AI-Design-MCP",
+      "url": "https://github.com/jau123/MeiGen-AI-Design-MCP",
+      "stars": 1822,
+      "description": "Discover inspiration and create images and videos with the latest AI models. Works with ChatGPT, Claude, Cursor, and other MCP clients.",
+      "score": 90,
+      "grade": "A",
+      "unpinned": false,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    },
+    {
+      "repo": "bitbonsai/mcpvault",
+      "url": "https://github.com/bitbonsai/mcpvault",
+      "stars": 1767,
+      "description": "A lightweight Model Context Protocol (MCP) server for safe Obsidian vault access",
+      "score": 70,
+      "grade": "C",
+      "unpinned": true,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (@bitbonsai/mcpvault@latest)"
+        }
+      ]
+    },
+    {
+      "repo": "punkpeye/mcp-remote",
+      "url": "https://github.com/punkpeye/mcp-remote",
+      "stars": 1709,
+      "description": "Connect an MCP Client that only supports local (stdio) servers to a Remote MCP Server.",
+      "score": 25,
+      "grade": "F",
+      "unpinned": true,
+      "plaintext_secret": true,
+      "cli_flag_secret": true,
+      "insecure_pattern": false,
+      "has_security_guidance": true,
+      "findings": [
+        {
+          "rule": "UNPINNED_EXECUTION",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "unpinned npx (mcp-remote)"
+        },
+        {
+          "rule": "PLAINTEXT_SECRET_CONFIG",
+          "severity": "HIGH",
+          "penalty": -30,
+          "detail": "plaintext env (AUTH_TOKEN)"
+        },
+        {
+          "rule": "CLI_FLAG_SECRET",
+          "severity": "MEDIUM",
+          "penalty": -15,
+          "detail": "secret via CLI flag (--token-endpoint)"
+        }
+      ]
+    },
+    {
+      "repo": "noopstudios/interactive-feedback-mcp",
+      "url": "https://github.com/noopstudios/interactive-feedback-mcp",
+      "stars": 1700,
+      "description": "Interactive User Feedback MCP",
+      "score": 90,
+      "grade": "A",
+      "unpinned": false,
+      "plaintext_secret": false,
+      "cli_flag_secret": false,
+      "insecure_pattern": false,
+      "has_security_guidance": false,
+      "findings": [
+        {
+          "rule": "NO_SECURITY_GUIDANCE",
+          "severity": "LOW",
+          "penalty": -10,
+          "detail": "No least-privilege/secret-hygiene note in README"
+        }
+      ]
+    }
+  ]
+}

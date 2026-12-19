@@ -9,6 +9,10 @@
 [![Node >= 20](https://img.shields.io/badge/node-%3E%3D20-339933.svg)](https://nodejs.org)
 [![Tests: 1300+ passing](https://img.shields.io/badge/tests-1300%2B%20passing-brightgreen.svg)](#development)
 
+### Live Demo: Blocking an MCP Prompt Injection in `<1ms`
+![GateZero live prompt injection defense demo](docs/demo.gif)
+*Real `npm run demo` run: `delete_repository` blocked in `0.079 ms`, `GITHUB_TOKEN` redacted, backdoor issue held for human approval, tamper-evident SHA-256 audit chain verified.*
+
 GateZero sits between your agent (Claude Desktop, Claude Code, Cursor, any MCP or A2A client) and the servers it calls:
 - Agents never hold the downstream credentials.
 - Budgets are integer cents, reserved before the call goes out.

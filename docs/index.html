@@ -163,7 +163,8 @@
         <span class="pill">APACHE-2.0 · DETERMINISTIC</span>
       </div>
       <div class="nav-links">
-        <a class="btn" href="#scanner">Instant Scanner</a>
+        <a class="btn" href="#demo">Live Demo</a>
+          <a class="btn" href="#scanner">Instant Scanner</a>
         <a class="btn" href="#scorecard">Top 100 Scorecard</a>
         <a class="btn btn-primary" href="https://github.com/gatezero-hq/gatezero" target="_blank" rel="noopener">★ Star on GitHub</a>
       </div>
@@ -182,6 +183,21 @@
         <div class="stat-card"><div class="stat-val" id="statGradeDF">—</div><div class="stat-label">Scored <strong>D</strong> or <strong>F</strong> on default quickstart</div></div>
       </div>
     </header>
+
+      <!-- LIVE RUNTIME DEMO -->
+      <section class="section" id="demo">
+        <h2 class="section-title">Live Runtime Demo: Blocking an MCP Prompt Injection</h2>
+        <p class="section-sub">
+          Static scanning finds bad defaults; GateZero's runtime gateway stops live attacks deterministically in <strong>&lt;1 ms</strong> ?
+          blocking <code>delete_repository</code>, redacting leaked tokens, pausing backdoor actions for human approval, and writing a tamper-evident hash chain.
+        </p>
+        <div class="card" style="padding: 14px; text-align: center;">
+          <img src="demo.gif" alt="GateZero live MCP prompt injection defense demo" style="width: 100%; max-width: 960px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.12); display: block; margin: 0 auto;" />
+          <div style="margin-top: 12px; font-size: 0.9rem; opacity: 0.85;">
+            Run it locally in 10 seconds: <code>git clone https://github.com/gatezero-hq/gatezero && cd gatezero && npm install && npm run demo</code>
+          </div>
+        </div>
+      </section>
 
     <!-- INSTANT BROWSER SCANNER -->
     <section class="section" id="scanner">
